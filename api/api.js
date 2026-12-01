@@ -2452,7 +2452,7 @@ function parseRecipients(value) {
         if (!text) continue;
         const angled = /<([^<>]*)>$/.exec(text);
         const candidate = normalizeEmailAddress((angled ? angled[1] : text).trim()) || '';
-        if (!/^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/.test(candidate)) {
+        if (!/^[^\s@<>,;"\x00-\x1f\x7f]+@[^\s@<>,;"\x00-\x1f\x7f]+\.[^\s@<>,;"\x00-\x1f\x7f]+$/.test(candidate)) {
             invalid.push(text);
             continue;
         }
@@ -2724,7 +2724,12 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
             ? sesMessageIdHeader(sesResult.MessageId, config.awsRegion || process.env.AWS_REGION)
             : `<${localMessageId}@${emailDomain}>`;
 
+        // From here on SES may already have sent the message. Nothing below
+        // may turn that into an error: the sender would send it again and
+        // everyone outside would get it twice. Problems are reported in the
+        // reply instead.
         const storedDeliveries = [];
+        const undelivered = [];
         if (localRecipients.length) {
             console.log(`[INFO] Same-domain delivery to ${localRecipients.length} mailbox(es)`);
             const rawEmail = buildRawMime({ ...mimeFields, messageIdHeader: localMessageIdHeader, plainAsIs: true });
@@ -2732,13 +2737,19 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
             // Save to S3 (same bucket as SES uses)
             const bucketName = config.s3BucketName || process.env.S3_BUCKET_NAME || 'vcmail-mail-inbox';
             const s3Client = config.s3Client || s3;
-            await s3Client.send(new PutObjectCommand({
-                Bucket: bucketName,
-                Key: localMessageId,
-                Body: rawEmail,
-                ContentType: 'message/rfc822'
-            }));
-            console.log(`[OK] Email saved to S3: s3://${bucketName}/${localMessageId}`);
+            try {
+                await s3Client.send(new PutObjectCommand({
+                    Bucket: bucketName,
+                    Key: localMessageId,
+                    Body: rawEmail,
+                    ContentType: 'message/rfc822'
+                }));
+                console.log(`[OK] Email saved to S3: s3://${bucketName}/${localMessageId}`);
+            } catch (rawCopyError) {
+                // Nothing has gone anywhere yet when SES was not involved.
+                if (!sesResult) throw rawCopyError;
+                console.error('[ERROR] Raw copy for same-domain delivery not saved:', rawCopyError);
+            }
 
             // Same shape parseEmailContent produces for mail that arrives through SES
             const emailData = {
@@ -2758,47 +2769,71 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
             };
 
             for (const address of localRecipients) {
-                storedDeliveries.push(await storeEmailForUser(localUsername(address), localMessageId, emailData, config, null, 'local'));
+                let stored = null;
+                try {
+                    stored = await storeEmailForUser(localUsername(address), localMessageId, emailData, config, null, 'local');
+                } catch (storeError) {
+                    console.error(`[ERROR] Same-domain delivery to ${address} failed:`, storeError);
+                }
+                if (stored) storedDeliveries.push(stored);
+                else undelivered.push(address);
+            }
+
+            // Nobody received anything: say so, and a retry is safe.
+            if (!sesResult && !storedDeliveries.length) {
+                return {
+                    statusCode: 500,
+                    headers,
+                    body: JSON.stringify({ error: 'The message could not be delivered. Please try again.' })
+                };
             }
         }
 
         // One record in the sender's sent folder, whoever it went to.
         const sentTimestamp = Date.now();
         const sentEmailKey = `email_${sentTimestamp}`;
-        const sentContentS3Key = await saveEmailContentToS3(uid, sentEmailKey, storedBody, 'sent', config);
-        console.log(`[OK] Sent email content saved to S3: ${sentContentS3Key}`);
-
         const sentMessageId = sesResult ? sesResult.MessageId : localMessageId;
-        const sentEmailRecord = {
-            messageId: sentMessageId,
-            from: senderEmail,
-            to: toHeader,
-            ...(ccHeader ? { cc: ccHeader } : {}),
-            subject: subject,
-            contentType: safeHtmlBody ? 'text/html' : 'text/plain',
-            timestamp: sentTimestamp,
-            headers: {
-                'content_type': outboundContentType,
-                'mime_version': '1.0',
-                'date': dateHeader,
-                'message_id': sesResult ? sesResult.MessageId : localMessageIdHeader
-            },
-            contentS3Key: sentContentS3Key
-        };
+        let sentRecordSaved = false;
+        try {
+            const sentContentS3Key = await saveEmailContentToS3(uid, sentEmailKey, storedBody, 'sent', config);
+            console.log(`[OK] Sent email content saved to S3: ${sentContentS3Key}`);
 
-        const sentEmailRef = firebaseApp.database().ref(`sent/${uid}/${sentEmailKey}`);
-        await sentEmailRef.set(sentEmailRecord);
-        console.log(`[OK] Email saved to sender's sent folder: sent/${uid}/${sentEmailKey}`);
+            const sentEmailRecord = {
+                messageId: sentMessageId,
+                from: senderEmail,
+                to: toHeader,
+                ...(ccHeader ? { cc: ccHeader } : {}),
+                subject: subject,
+                contentType: safeHtmlBody ? 'text/html' : 'text/plain',
+                timestamp: sentTimestamp,
+                headers: {
+                    'content_type': outboundContentType,
+                    'mime_version': '1.0',
+                    'date': dateHeader,
+                    'message_id': localMessageIdHeader
+                },
+                contentS3Key: sentContentS3Key
+            };
 
-        // Update sent email count
-        const sentCountsRef = firebaseApp.database().ref(`users/${uid}/emailCounts/sent`);
-        await sentCountsRef.transaction((currentCount) => {
-            return (currentCount || 0) + 1;
-        });
-        console.log(`[OK] Sent email count updated`);
+            await firebaseApp.database().ref(`sent/${uid}/${sentEmailKey}`).set(sentEmailRecord);
+            sentRecordSaved = true;
+            console.log(`[OK] Email saved to sender's sent folder: sent/${uid}/${sentEmailKey}`);
+
+            // Update sent email count
+            await firebaseApp.database().ref(`users/${uid}/emailCounts/sent`).transaction((currentCount) => {
+                return (currentCount || 0) + 1;
+            });
+            console.log(`[OK] Sent email count updated`);
+        } catch (sentError) {
+            console.error('[ERROR] Message went out but its Sent record was not fully saved:', sentError);
+        }
 
         for (const storedDelivery of storedDeliveries) {
-            if (storedDelivery) await domainHooks.notifyEmailStored(storedDelivery);
+            try {
+                await domainHooks.notifyEmailStored(storedDelivery);
+            } catch (hookError) {
+                console.error('[ERROR] Domain hook failed after delivery:', hookError);
+            }
         }
 
         return {
@@ -2810,8 +2845,9 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
                     : 'Email sent successfully (same-domain delivery)',
                 messageId: sentMessageId,
                 // The sent folder record, so the page can show it without writing its own.
-                sentId: sentEmailKey,
-                timestamp: sentTimestamp
+                ...(sentRecordSaved ? { sentId: sentEmailKey, timestamp: sentTimestamp } : {}),
+                // Mailboxes on this domain the message could not be written to.
+                ...(undelivered.length ? { undelivered } : {})
             })
         };
 

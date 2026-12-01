@@ -400,3 +400,57 @@ describe('sendEmail to several people', () => {
         assert.equal(parseRaw(raw).headers['cc'], to);
     });
 });
+
+describe('sendEmail when something fails after the message has gone', () => {
+    const sentOf = (db) => Object.entries(db.data).filter(([k]) => k.startsWith('sent/u1/'));
+    const failingS3 = (config, match) => {
+        const real = config.s3Client.send;
+        config.s3Client.send = async (cmd) => {
+            if (match(String(cmd.input.Key))) throw new Error('s3 down');
+            return real(cmd);
+        };
+    };
+
+    it('still answers 200 once SES has sent, and names the mailbox it could not write to', async () => {
+        const db = seed();
+        db.data['usernames/carol'] = 'u3';
+        db.data['users/u3/profile'] = { username: 'carol', email: 'carol@example.com' };
+        const config = fakeConfig(db);
+        failingS3(config, (key) => key.startsWith('emails/u2/'));
+        const res = await handleSendEmail(post({ to: 'iris@elsewhere.org, bob@example.com, carol@example.com', subject: 'hi', body: 'x' }), { uid: 'u1' }, {}, config);
+        assert.equal(res.statusCode, 200);
+        assert.deepEqual(JSON.parse(res.body).undelivered, ['bob@example.com']);
+        assert.equal(config.sesCalls.length, 1);
+        assert.equal(Object.keys(db.data).filter((k) => k.startsWith('emails/u3/')).length, 1);
+        assert.equal(sentOf(db).length, 1);
+    });
+
+    it('does not ask for a resend when only the Sent record fails', async () => {
+        const db = seed();
+        const config = fakeConfig(db);
+        failingS3(config, (key) => key.startsWith('sent/'));
+        const res = await handleSendEmail(post({ to: 'iris@elsewhere.org, bob@example.com', subject: 'hi', body: 'x' }), { uid: 'u1' }, {}, config);
+        assert.equal(res.statusCode, 200);
+        const reply = JSON.parse(res.body);
+        assert.equal(reply.sentId, undefined);
+        assert.equal(reply.undelivered, undefined);
+        assert.equal(Object.keys(db.data).filter((k) => k.startsWith('emails/u2/')).length, 1);
+    });
+
+    it('says so, and is safe to retry, when a same-domain message reached nobody', async () => {
+        const db = seed();
+        const config = fakeConfig(db);
+        failingS3(config, (key) => key.startsWith('emails/u2/'));
+        const res = await handleSendEmail(post({ to: 'bob@example.com', subject: 'hi', body: 'x' }), { uid: 'u1' }, {}, config);
+        assert.equal(res.statusCode, 500);
+        assert.equal(sentOf(db).length, 0);
+        assert.equal(Object.keys(db.data).filter((k) => k.startsWith('emails/u2/')).length, 0);
+    });
+
+    it('refuses an address with a control character', async () => {
+        const config = fakeConfig(seed());
+        const res = await handleSendEmail(post({ to: `ir${String.fromCharCode(1)}is@elsewhere.org`, subject: 'hi', body: 'x' }), { uid: 'u1' }, {}, config);
+        assert.equal(res.statusCode, 400);
+        assert.equal(config.sesCalls.length, 0);
+    });
+});

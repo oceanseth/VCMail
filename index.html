@@ -183,7 +183,7 @@
         <div class="email-actions">
           <button class="btn" id="reply-btn">Reply</button>
           <button class="btn" id="reply-all-btn" hidden>Reply all</button>
-<button class="btn btn-danger" id="delete-email-btn">Delete</button>
+          <button class="btn btn-danger" id="delete-email-btn">Delete</button>
         </div>
       </div>
       <div class="email-header">
@@ -202,7 +202,7 @@
           <span class="email-detail-label">Cc:</span>
           <span id="email-cc"></span>
         </div>
-<div class="email-detail">
+        <div class="email-detail">
           <span class="email-detail-label">Date:</span>
           <span id="email-date"></span>
         </div>
@@ -229,7 +229,7 @@
           <label for="cc-input">Cc</label>
           <input class="input" id="cc-input" autocomplete="off" />
         </div>
-<script>
+        <script>
           // Update placeholder
           document.addEventListener('DOMContentLoaded', function() {
             const emailDomain = window.VCMAIL_CONFIG?.domain || 'example.com';

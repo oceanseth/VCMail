@@ -177,16 +177,18 @@ class EmailCache {
         this.sentLastTimestamp = data.sentLastTimestamp || null;
         this.inboxHasMore = data.inboxHasMore !== undefined ? data.inboxHasMore : true;
         this.sentHasMore = data.sentHasMore !== undefined ? data.sentHasMore : true;
-        // A cache written before lists were paged by date can wrongly say
-        // there is no older mail: ask again.
+        this.inboxListedTo = data.inboxListedTo || 0;
+        this.sentListedTo = data.sentListedTo || 0;
+        // A cache written before lists were paged by date can have gaps and a
+        // wrong idea of whether older mail exists: start clean.
         if (data.cacheVersion !== EMAIL_CACHE_VERSION) {
-          this.inboxHasMore = true;
-          this.sentHasMore = true;
+          this.initializeEmptyCache();
+          return;
         }
         this._sortOrder('inbox');
         this._sortOrder('sent');
 
-console.log(`📧 Loaded cache from localStorage: ${this.inboxCache.size} inbox, ${this.sentCache.size} sent emails`);
+        console.log(`📧 Loaded cache from localStorage: ${this.inboxCache.size} inbox, ${this.sentCache.size} sent emails`);
       } else {
         this.initializeEmptyCache();
       }
@@ -208,6 +210,8 @@ console.log(`📧 Loaded cache from localStorage: ${this.inboxCache.size} inbox,
     this.sentLastTimestamp = null;
     this.inboxHasMore = true;
     this.sentHasMore = true;
+    this.inboxListedTo = 0;
+    this.sentListedTo = 0;
   }
 
   // Newest first. Mail reaches the cache in whatever order it was fetched
@@ -239,9 +243,11 @@ console.log(`📧 Loaded cache from localStorage: ${this.inboxCache.size} inbox,
     if (folder === 'inbox') {
       this.inboxCache.clear();
       this.inboxOrder = [];
+      this.inboxListedTo = 0;
     } else {
       this.sentCache.clear();
       this.sentOrder = [];
+      this.sentListedTo = 0;
     }
     this.saveToStorage();
   }
@@ -251,6 +257,8 @@ console.log(`📧 Loaded cache from localStorage: ${this.inboxCache.size} inbox,
     try {
       const data = {
         cacheVersion: EMAIL_CACHE_VERSION,
+        inboxListedTo: this.inboxListedTo,
+        sentListedTo: this.sentListedTo,
         inboxCache: Array.from(this.inboxCache.entries()),
         sentCache: Array.from(this.sentCache.entries()),
         inboxOrder: this.inboxOrder,
@@ -390,10 +398,10 @@ console.log(`📧 Loaded cache from localStorage: ${this.inboxCache.size} inbox,
       order.push(email.id);
       this._sortOrder(folder);
       this._maintainSize(folder);
-      
-      // Save to localStorage
       this.saveToStorage();
+      return true;
     }
+    return false;
   }
 
   // Update email with full content (for in-memory use, doesn't persist to localStorage)
@@ -438,9 +446,23 @@ console.log(`📧 Loaded cache from localStorage: ${this.inboxCache.size} inbox,
     return lastQuery && (Date.now() - lastQuery) < maxAge;
   }
 
-  // Whether the folder's list has been fetched at least once
-  hasListed(folder) {
-    return !!(folder === 'inbox' ? this.lastInboxQuery : this.lastSentQuery);
+  // How far the folder's list has been fetched: the newest timestamp a list
+  // query has returned (0 when it was never listed). Mail that reaches the
+  // cache another way (a message just sent, a live arrival) does not move it,
+  // so a refresh still picks up whatever else was written in between.
+  getListedTo(folder) {
+    return (folder === 'inbox' ? this.inboxListedTo : this.sentListedTo) || 0;
+  }
+
+  setListedTo(folder, timestamp) {
+    const value = Math.max(this.getListedTo(folder), Number(timestamp) || 0);
+    if (folder === 'inbox') this.inboxListedTo = value;
+    else this.sentListedTo = value;
+    this.saveToStorage();
+  }
+
+  isFull(folder) {
+    return (folder === 'inbox' ? this.inboxCache : this.sentCache).size >= this.maxSize;
   }
 
   // Check if there are more emails to load
@@ -502,6 +524,8 @@ console.log(`📧 Loaded cache from localStorage: ${this.inboxCache.size} inbox,
     this.inboxHasMore = true;
     this.sentHasMore = true;
     
+    this.inboxListedTo = 0;
+    this.sentListedTo = 0;
     // Clear localStorage
     localStorage.removeItem(this.storageKey);
   }
@@ -1093,6 +1117,13 @@ backToInboxComposeBtn.addEventListener('click', () => {
 
 async function openReply(all) {
   if (!viewingEmail) return;
+  if (all) {
+    // Reply all needs the Cc line, which older cached mail does not carry yet.
+    const target = viewingEmail;
+    await loadCcIfMissing(target, currentFolder);
+    if (viewingEmail !== target) return;
+    if (target.cc === undefined) showToast('Could not read who was in Cc. Check the recipients before sending.');
+  }
   // A reply is already open for this mail: keep the draft, bring it into view,
   // and only change who it goes to when the other button was pressed.
   if (composing && replyingTo && replyingTo.id === viewingEmail.id) {
@@ -1909,7 +1940,16 @@ function bareAddress(entry) {
   const text = String(entry || '').trim();
   const angled = text.match(/<([^<>]*)>$/);
   const candidate = normalizeEmailAddress((angled ? angled[1] : text).trim()) || '';
-  return /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/.test(candidate) ? candidate : '';
+  return /^[^\s@<>,;"\x00-\x1f\x7f]+@[^\s@<>,;"\x00-\x1f\x7f]+\.[^\s@<>,;"\x00-\x1f\x7f]+$/.test(candidate) ? candidate : '';
+}
+
+// One recipient as it can go in the To field. A name with a bare comma in it
+// ("Miller, Hans <h@x.de>") would read as two entries there, so only the
+// address is used for those.
+function singleRecipientEntry(value) {
+  const text = String(value || '').trim();
+  if (splitAddressList(text).length === 1 && bareAddress(text)) return text;
+  return bareAddress(extractEmailAddress(text)) || text;
 }
 
 // Who a reply to everyone goes to, the way Gmail fills it in: the sender and
@@ -1918,16 +1958,31 @@ function bareAddress(entry) {
 function replyAllRecipientsFor(email) {
   const own = ownEmailAddress();
   const seen = new Set(own ? [own] : []);
-  const take = (entries) => entries.filter((entry) => {
-    const key = bareAddress(entry).toLowerCase();
-    if (!key || seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  // An entry written in a way we cannot read whole (a comment after the
+  // address, a group name) still gives up its address: nobody is left out.
+  const take = (entries) => {
+    const kept = [];
+    for (const entry of entries) {
+      let text = entry;
+      let key = bareAddress(entry).toLowerCase();
+      if (!key) {
+        text = bareAddress(extractEmailAddress(entry));
+        key = text.toLowerCase();
+      }
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      kept.push(text);
+    }
+    return kept;
+  };
   const fromOwn = !!own && extractEmailAddress(email?.from).toLowerCase() === own;
-  const sender = fromOwn ? [] : splitAddressList(replyRecipientFor(email));
-  const to = take([...sender, ...splitAddressList(email?.to)]);
-  const cc = take(splitAddressList(email?.cc));
+  const sender = fromOwn ? [] : [singleRecipientEntry(replyRecipientFor(email))];
+  let to = take([...sender, ...splitAddressList(email?.to)]);
+  let cc = take(splitAddressList(email?.cc));
+  if (!to.length && cc.length) {
+    to = cc;
+    cc = [];
+  }
   return { to, cc };
 }
 
@@ -1939,7 +1994,7 @@ function setCcValue(value) {
 
 function applyReplyRecipients(email, all) {
   replyAllMode = !!all;
-  let to = [replyRecipientFor(email)];
+  let to = [singleRecipientEntry(replyRecipientFor(email))];
   let cc = [];
   if (all) {
     const everyone = replyAllRecipientsFor(email);
@@ -2240,7 +2295,7 @@ async function showComposeView() {
   }
 
   applyReplyRecipients(replyTarget, replyAllMode);
-subjectInput.value = replySubjectFor(replyTarget);
+  subjectInput.value = replySubjectFor(replyTarget);
   focusEditorAtStart();
   composeSection.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 
@@ -2650,6 +2705,10 @@ async function sendEmail() {
       messageId: result.messageId || result.MessageId || `local_${Date.now()}`
     };
 
+    if (Array.isArray(result.undelivered) && result.undelivered.length) {
+      alert(`The message was sent, but it could not be delivered to: ${result.undelivered.join(', ')}. Please send it to them again.`);
+    }
+
     if (result.sentId) {
       // The server has already written the Sent record: show that one.
       emailCache.addEmail('sent', { ...sentEmail, id: result.sentId, read: true });
@@ -2759,6 +2818,7 @@ function renderInboxList() {
 
 const LIST_PAGE_SIZE = 20;
 const LIST_REFRESH_SIZE = 50;
+const LIST_REFRESH_OVERLAP_MS = 30 * 60 * 1000;
 
 async function loadInbox(loadMore = false) {
   if (!userUid) return;
@@ -2779,19 +2839,21 @@ async function loadInbox(loadMore = false) {
     }
     
     // What to ask for: the page before the oldest mail we hold, whatever
-    // arrived since the newest we hold, or the newest page when we hold none.
-    const { newest, oldest } = emailCache.getTimestampBounds('inbox');
+    // was written since the list was last fetched, or the newest page when
+    // the folder was never listed. A refresh reaches back a little before the
+    // last fetch: a record is stamped when the mail was received and can be
+    // written some time later.
+    const { oldest } = emailCache.getTimestampBounds('inbox');
+    const listedTo = emailCache.getListedTo('inbox');
     const olderPage = loadMore && !!oldest;
-    // Mail can be held before the folder was ever listed (a message just
-    // sent, say): that is not a list to refresh, the first page is still owed.
-    const refresh = !loadMore && !!newest && emailCache.hasListed('inbox');
+    const refresh = !loadMore && !!listedTo;
     const folderRef = ref(db, `emails/${userUid}`);
     let q;
     if (olderPage) {
       // One extra: the oldest mail we hold comes back with its page.
       q = query(folderRef, orderByChild('timestamp'), endAt(oldest), limitToLast(LIST_PAGE_SIZE + 1));
     } else if (refresh) {
-      q = query(folderRef, orderByChild('timestamp'), startAt(newest), limitToLast(LIST_REFRESH_SIZE));
+      q = query(folderRef, orderByChild('timestamp'), startAt(listedTo - LIST_REFRESH_OVERLAP_MS), limitToLast(LIST_REFRESH_SIZE));
     } else {
       q = query(folderRef, orderByChild('timestamp'), limitToLast(LIST_PAGE_SIZE));
     }
@@ -2811,8 +2873,12 @@ async function loadInbox(loadMore = false) {
     emailCache.markDataFresh('inbox');
 
     // A refresh that finds nothing new says nothing about older mail.
+    if (!olderPage && list.length > 0) {
+      emailCache.setListedTo('inbox', Math.max(...list.map(item => Number(item.timestamp) || 0)));
+    }
     if (olderPage) {
-      emailCache.setHasMore('inbox', list.length === LIST_PAGE_SIZE + 1);
+      // A full cache cannot take older mail: stop offering it.
+      emailCache.setHasMore('inbox', list.length === LIST_PAGE_SIZE + 1 && !emailCache.isFull('inbox'));
     } else if (!refresh) {
       emailCache.setHasMore('inbox', list.length === LIST_PAGE_SIZE);
     } else if (overflowed) {
@@ -2866,19 +2932,21 @@ async function loadSentEmails(loadMore = false) {
     }
     
     // What to ask for: the page before the oldest mail we hold, whatever
-    // arrived since the newest we hold, or the newest page when we hold none.
-    const { newest, oldest } = emailCache.getTimestampBounds('sent');
+    // was written since the list was last fetched, or the newest page when
+    // the folder was never listed. A refresh reaches back a little before the
+    // last fetch: a record is stamped when the mail was received and can be
+    // written some time later.
+    const { oldest } = emailCache.getTimestampBounds('sent');
+    const listedTo = emailCache.getListedTo('sent');
     const olderPage = loadMore && !!oldest;
-    // Mail can be held before the folder was ever listed (a message just
-    // sent, say): that is not a list to refresh, the first page is still owed.
-    const refresh = !loadMore && !!newest && emailCache.hasListed('sent');
+    const refresh = !loadMore && !!listedTo;
     const folderRef = ref(db, `sent/${userUid}`);
     let q;
     if (olderPage) {
       // One extra: the oldest mail we hold comes back with its page.
       q = query(folderRef, orderByChild('timestamp'), endAt(oldest), limitToLast(LIST_PAGE_SIZE + 1));
     } else if (refresh) {
-      q = query(folderRef, orderByChild('timestamp'), startAt(newest), limitToLast(LIST_REFRESH_SIZE));
+      q = query(folderRef, orderByChild('timestamp'), startAt(listedTo - LIST_REFRESH_OVERLAP_MS), limitToLast(LIST_REFRESH_SIZE));
     } else {
       q = query(folderRef, orderByChild('timestamp'), limitToLast(LIST_PAGE_SIZE));
     }
@@ -2898,8 +2966,12 @@ async function loadSentEmails(loadMore = false) {
     emailCache.markDataFresh('sent');
 
     // A refresh that finds nothing new says nothing about older mail.
+    if (!olderPage && list.length > 0) {
+      emailCache.setListedTo('sent', Math.max(...list.map(item => Number(item.timestamp) || 0)));
+    }
     if (olderPage) {
-      emailCache.setHasMore('sent', list.length === LIST_PAGE_SIZE + 1);
+      // A full cache cannot take older mail: stop offering it.
+      emailCache.setHasMore('sent', list.length === LIST_PAGE_SIZE + 1 && !emailCache.isFull('sent'));
     } else if (!refresh) {
       emailCache.setHasMore('sent', list.length === LIST_PAGE_SIZE);
     } else if (overflowed) {
@@ -2923,8 +2995,8 @@ function setupRealtimeListener() {
   if (!userUid || emailListener) return;
   
   // Use cached timestamp if available, otherwise use the global lastEmailTimestamp
-  const cachedTimestamp = emailCache.getTimestampBounds('inbox').newest;
-  const listenerTimestamp = Math.max(cachedTimestamp, lastEmailTimestamp);
+  const listedTo = emailCache.getListedTo('inbox') || lastEmailTimestamp;
+  const listenerTimestamp = Math.max(0, listedTo - LIST_REFRESH_OVERLAP_MS);
 
   console.log(`Setting up real-time email listener (timestamp: ${listenerTimestamp})`);
   
@@ -2942,15 +3014,16 @@ function setupRealtimeListener() {
     
     console.log(`📧 New email received: ${email.subject}`);
     
-    // Add new email to cache
-    emailCache.addEmail('inbox', email);
-    
+    // The listener reaches back before the last fetch, so it also reports
+    // mail that is already listed: only mail we did not hold is news.
+    if (!emailCache.addEmail('inbox', email)) return;
+
     // Update last email timestamp
-    lastEmailTimestamp = Math.max(lastEmailTimestamp, email.timestamp);
-    
+    lastEmailTimestamp = Math.max(lastEmailTimestamp, Number(email.timestamp) || 0);
+
     // Show visual indicator for new email
     showNewEmailIndicator(1);
-    
+
     // Update the inbox if we're viewing it
     if (!composing && !viewingEmail) {
       renderInboxList();
