@@ -182,7 +182,8 @@
         <button class="btn" id="back-to-inbox-btn">&larr; Inbox</button>
         <div class="email-actions">
           <button class="btn" id="reply-btn">Reply</button>
-          <button class="btn btn-danger" id="delete-email-btn">Delete</button>
+          <button class="btn" id="reply-all-btn" hidden>Reply all</button>
+<button class="btn btn-danger" id="delete-email-btn">Delete</button>
         </div>
       </div>
       <div class="email-header">
@@ -197,7 +198,11 @@
           <span class="email-detail-label">To:</span>
           <span id="email-to"></span>
         </div>
-        <div class="email-detail">
+        <div class="email-detail" id="email-cc-row" hidden>
+          <span class="email-detail-label">Cc:</span>
+          <span id="email-cc"></span>
+        </div>
+<div class="email-detail">
           <span class="email-detail-label">Date:</span>
           <span id="email-date"></span>
         </div>
@@ -217,9 +222,14 @@
         <div class="compose-field">
           <label for="to-input" id="to-label">To</label>
           <input class="input" id="to-input" required placeholder="recipient@example.com" />
+          <button type="button" class="compose-link-btn" id="show-cc-btn">Cc</button>
           <button type="button" class="compose-link-btn" id="edit-subject-btn" hidden>Edit subject</button>
         </div>
-        <script>
+        <div class="compose-field" id="cc-field" hidden>
+          <label for="cc-input">Cc</label>
+          <input class="input" id="cc-input" autocomplete="off" />
+        </div>
+<script>
           // Update placeholder
           document.addEventListener('DOMContentLoaded', function() {
             const emailDomain = window.VCMAIL_CONFIG?.domain || 'example.com';

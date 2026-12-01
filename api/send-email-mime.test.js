@@ -277,3 +277,126 @@ describe('stored headers a reply needs', () => {
         assert.equal(stored[0][1].headers.reply_to, 'Noam <noam@elsewhere.org>');
     });
 });
+
+describe('sendEmail to several people', () => {
+    const { parseRecipients } = require('./api.js');
+    const sentOf = (db) => Object.entries(db.data).filter(([k]) => k.startsWith('sent/u1/'));
+    const inboxOf = (db, uid) => Object.entries(db.data).filter(([k]) => k.startsWith(`emails/${uid}/`));
+
+    it('splits an address list without splitting inside names', () => {
+        const parsed = parseRecipients('"Teije, Iris ten" <iris@elsewhere.org>, Noam <noam@elsewhere.org>; matt@third.net, IRIS@elsewhere.org,');
+        assert.deepEqual(parsed.addresses, ['iris@elsewhere.org', 'noam@elsewhere.org', 'matt@third.net']);
+        assert.deepEqual(parsed.invalid, []);
+        assert.deepEqual(parseRecipients(['a@x.org', 'b@x.org']).addresses, ['a@x.org', 'b@x.org']);
+        assert.deepEqual(parseRecipients(undefined), { addresses: [], invalid: [] });
+    });
+
+    it('reports an entry that is not one address instead of dropping it', () => {
+        assert.deepEqual(parseRecipients('bob, eve@x.org').invalid, ['bob']);
+        assert.deepEqual(parseRecipients('a@x.org b@x.org').invalid, ['a@x.org b@x.org']);
+        assert.equal(parseRecipients(`a@x.org${CRLF}Bcc: v@x.org`).addresses.length, 0);
+    });
+
+    it('sends one message to everyone in To and Cc', async () => {
+        const db = seed();
+        const config = fakeConfig(db);
+        const res = await handleSendEmail(post({
+            to: 'Iris <iris@elsewhere.org>, noam@elsewhere.org', cc: 'matt@third.net, iris@elsewhere.org',
+            subject: 'Re: Intro', body: 'See you all Wednesday.', inReplyTo: '<m2@elsewhere.org>'
+        }), { uid: 'u1' }, {}, config);
+        assert.equal(res.statusCode, 200);
+        assert.equal(config.sesCalls.length, 1);
+        const cmd = config.sesCalls[0];
+        assert.equal(cmd.constructor.name, 'SendRawEmailCommand');
+        assert.deepEqual(cmd.input.Destinations, ['iris@elsewhere.org', 'noam@elsewhere.org', 'matt@third.net']);
+        const parsed = parseRaw(Buffer.from(cmd.input.RawMessage.Data).toString('utf8'));
+        assert.equal(parsed.headers['to'], 'iris@elsewhere.org, noam@elsewhere.org');
+        assert.equal(parsed.headers['cc'], 'matt@third.net');
+        assert.equal(parsed.headers['bcc'], undefined);
+        const sent = sentOf(db);
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0][1].to, 'iris@elsewhere.org, noam@elsewhere.org');
+        assert.equal(sent[0][1].cc, 'matt@third.net');
+        const reply = JSON.parse(res.body);
+        assert.equal(`sent/u1/${reply.sentId}`, sent[0][0]);
+        assert.equal(reply.timestamp, sent[0][1].timestamp);
+        assert.equal(db.data['users/u1/emailCounts/sent'], 1);
+    });
+
+    it('a plain message to two people names both in its headers', async () => {
+        const config = fakeConfig(seed());
+        await handleSendEmail(post({ to: 'iris@elsewhere.org, noam@elsewhere.org', subject: 'hi', body: 'hello' }), { uid: 'u1' }, {}, config);
+        assert.equal(config.sesCalls[0].constructor.name, 'SendRawEmailCommand');
+        assert.equal(parseRaw(Buffer.from(config.sesCalls[0].input.RawMessage.Data).toString('utf8')).headers['to'], 'iris@elsewhere.org, noam@elsewhere.org');
+    });
+
+    it('delivers a mailbox on this domain directly and everyone else through SES, once each', async () => {
+        const db = seed();
+        const config = fakeConfig(db);
+        const res = await handleSendEmail(post({
+            to: 'iris@elsewhere.org', cc: 'Bob@Example.com', subject: 'Re: Intro', body: 'hello both', htmlBody: '<div>hello both</div>'
+        }), { uid: 'u1' }, {}, config);
+        assert.equal(res.statusCode, 200);
+        assert.equal(config.sesCalls.length, 1);
+        assert.deepEqual(config.sesCalls[0].input.Destinations, ['iris@elsewhere.org']);
+        const inbox = inboxOf(db, 'u2');
+        assert.equal(inbox.length, 1);
+        assert.equal(inbox[0][1].to, 'iris@elsewhere.org');
+        assert.equal(inbox[0][1].cc, 'Bob@Example.com');
+        assert.equal(inbox[0][1].headers.message_id, '<ses-1@email.amazonses.com>');
+        assert.equal(sentOf(db).length, 1);
+        assert.equal(JSON.parse(res.body).messageId, 'ses-1');
+    });
+
+    it('delivers to two mailboxes on this domain without SES', async () => {
+        const db = seed();
+        db.data['usernames/carol'] = 'u3';
+        db.data['users/u3/profile'] = { username: 'carol', email: 'carol@example.com' };
+        const config = fakeConfig(db);
+        const res = await handleSendEmail(post({ to: 'bob@example.com, carol@example.com', subject: 'hi', body: 'team note' }), { uid: 'u1' }, {}, config);
+        assert.equal(res.statusCode, 200);
+        assert.equal(config.sesCalls.length, 0);
+        assert.equal(inboxOf(db, 'u2').length, 1);
+        assert.equal(inboxOf(db, 'u3').length, 1);
+        assert.equal(inboxOf(db, 'u3')[0][1].to, 'bob@example.com, carol@example.com');
+        assert.equal(sentOf(db).length, 1);
+    });
+
+    it('sends nothing when one mailbox on this domain does not exist', async () => {
+        const db = seed();
+        const config = fakeConfig(db);
+        const res = await handleSendEmail(post({ to: 'iris@elsewhere.org, bob@example.com', cc: 'nobody@example.com', subject: 'hi', body: 'x' }), { uid: 'u1' }, {}, config);
+        assert.equal(res.statusCode, 404);
+        assert.match(JSON.parse(res.body).error, /nobody@example\.com/);
+        assert.equal(config.sesCalls.length, 0);
+        assert.equal(inboxOf(db, 'u2').length, 0);
+        assert.equal(sentOf(db).length, 0);
+    });
+
+    it('refuses the whole message when any entry is not an address', async () => {
+        for (const bad of [{ to: 'iris@elsewhere.org, bob' }, { to: 'iris@elsewhere.org', cc: 'not an address' }, { to: `iris@elsewhere.org${CRLF}Bcc: v@x.org` }, { to: ' , ' }]) {
+            const db = seed();
+            const config = fakeConfig(db);
+            const res = await handleSendEmail(post({ subject: 'hi', body: 'x', ...bad }), { uid: 'u1' }, {}, config);
+            assert.equal(res.statusCode, 400, JSON.stringify(bad));
+            assert.equal(config.sesCalls.length, 0);
+            assert.equal(sentOf(db).length, 0);
+        }
+    });
+
+    it('caps the number of recipients', async () => {
+        const config = fakeConfig(seed());
+        const many = Array.from({ length: 51 }, (_, i) => `p${i}@elsewhere.org`).join(', ');
+        const res = await handleSendEmail(post({ to: many, subject: 'hi', body: 'x' }), { uid: 'u1' }, {}, config);
+        assert.equal(res.statusCode, 400);
+        assert.equal(config.sesCalls.length, 0);
+    });
+
+    it('keeps a long recipient list inside the header line limit', () => {
+        const to = Array.from({ length: 50 }, (_, i) => `person-number-${i}@a-rather-long-domain-name.example.org`).join(', ');
+        const raw = buildRawMime({ ...base, to, cc: to, plainBody: 'x' });
+        for (const line of raw.split(CRLF)) assert.ok(line.length <= 998, `line of ${line.length}`);
+        assert.equal(parseRaw(raw).headers['to'], to);
+        assert.equal(parseRaw(raw).headers['cc'], to);
+    });
+});

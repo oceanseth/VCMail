@@ -218,6 +218,7 @@ textarea {
 
 /* The display rules below would otherwise override the hidden attribute. */
 #compose-section [hidden],
+#email-view-section [hidden],
 .vcmail-toast[hidden] {
   display: none !important;
 }

@@ -469,7 +469,9 @@ describe('addresses with a dot', () => {
         });
         const config = fakeConfig('masky.ai', db);
         const res = parse(await handleSendEmail(post({ to: 'mario,ai@masky.ai', subject: 's', body: 'b' }), { uid: 'u3' }, {}, config));
-        assert.equal(res.status, 404);
+        // A comma now separates recipients, and "mario" alone is not an address.
+        assert.equal(res.status, 400);
+        assert.equal(Object.keys(db.data).filter((k) => k.startsWith('emails/') || k.startsWith('sent/')).length, 0);
         const emailData = { from: 'out@elsewhere.org', to: 'mario,ai@masky.ai', subject: 'hi', body: 'text', headers: { 'content-type': 'text/plain' } };
         await storeEmailForUser('mario,ai', 'ses-comma', emailData, config, 1000).catch(() => null);
         assert.equal(Object.keys(db.data).filter((k) => k.startsWith('emails/u1/')).length, 0);

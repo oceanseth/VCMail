@@ -1,6 +1,6 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebase-app.js";
 import { getAuth, onAuthStateChanged, signInWithPopup, GoogleAuthProvider, signOut, createUserWithEmailAndPassword, signInWithEmailAndPassword, EmailAuthProvider } from "https://www.gstatic.com/firebasejs/9.23.0/firebase-auth.js";
-import { getDatabase, ref, get, set, push, query, orderByChild, limitToLast, startAfter, onValue, onChildAdded } from "https://www.gstatic.com/firebasejs/9.23.0/firebase-database.js";
+import { getDatabase, ref, get, set, push, query, orderByChild, limitToLast, startAfter, startAt, endAt, onValue, onChildAdded } from "https://www.gstatic.com/firebasejs/9.23.0/firebase-database.js";
 import { firebaseConfig, vcmailConfig } from "./firebaseConfig.js";
 import {
   getGoogleOAuthClientId,
@@ -148,8 +148,10 @@ let currentFolder = 'inbox'; // Track current folder (inbox or sent)
 let totalInboxCount = 0; // Track total inbox count
 let totalSentCount = 0; // Track total sent count
 let composeQuoteState = null; // Original message quote for the open compose/reply
+let replyAllMode = false; // The open reply goes to everyone on the original
 
 // Email cache management
+const EMAIL_CACHE_VERSION = 2;
 class EmailCache {
   constructor(maxSize = 1000) {
     this.maxSize = maxSize;
@@ -175,8 +177,16 @@ class EmailCache {
         this.sentLastTimestamp = data.sentLastTimestamp || null;
         this.inboxHasMore = data.inboxHasMore !== undefined ? data.inboxHasMore : true;
         this.sentHasMore = data.sentHasMore !== undefined ? data.sentHasMore : true;
-        
-        console.log(`📧 Loaded cache from localStorage: ${this.inboxCache.size} inbox, ${this.sentCache.size} sent emails`);
+        // A cache written before lists were paged by date can wrongly say
+        // there is no older mail: ask again.
+        if (data.cacheVersion !== EMAIL_CACHE_VERSION) {
+          this.inboxHasMore = true;
+          this.sentHasMore = true;
+        }
+        this._sortOrder('inbox');
+        this._sortOrder('sent');
+
+console.log(`📧 Loaded cache from localStorage: ${this.inboxCache.size} inbox, ${this.sentCache.size} sent emails`);
       } else {
         this.initializeEmptyCache();
       }
@@ -200,10 +210,47 @@ class EmailCache {
     this.sentHasMore = true;
   }
 
+  // Newest first. Mail reaches the cache in whatever order it was fetched
+  // (a page of older mail, a refresh, one new arrival), so the list order
+  // always comes from the timestamps and never from the order of arrival.
+  _sortOrder(folder) {
+    const cache = folder === 'inbox' ? this.inboxCache : this.sentCache;
+    const order = folder === 'inbox' ? this.inboxOrder : this.sentOrder;
+    const time = (id) => Number(cache.get(id)?.timestamp) || 0;
+    order.sort((a, b) => (time(b) - time(a)) || (a < b ? 1 : a > b ? -1 : 0));
+  }
+
+  // Timestamps of the newest and the oldest mail held for a folder (0 when empty).
+  getTimestampBounds(folder) {
+    const cache = folder === 'inbox' ? this.inboxCache : this.sentCache;
+    let newest = 0;
+    let oldest = 0;
+    for (const email of cache.values()) {
+      const time = Number(email.timestamp) || 0;
+      if (!time) continue;
+      if (time > newest) newest = time;
+      if (!oldest || time < oldest) oldest = time;
+    }
+    return { newest, oldest };
+  }
+
+  // Forget one folder's mail (the next load starts from the newest again).
+  resetFolder(folder) {
+    if (folder === 'inbox') {
+      this.inboxCache.clear();
+      this.inboxOrder = [];
+    } else {
+      this.sentCache.clear();
+      this.sentOrder = [];
+    }
+    this.saveToStorage();
+  }
+
   // Save cache to localStorage
   saveToStorage() {
     try {
       const data = {
+        cacheVersion: EMAIL_CACHE_VERSION,
         inboxCache: Array.from(this.inboxCache.entries()),
         sentCache: Array.from(this.sentCache.entries()),
         inboxOrder: this.inboxOrder,
@@ -230,6 +277,7 @@ class EmailCache {
       subject: normalizedEmail.subject,
       from: normalizedEmail.from,
       to: normalizedEmail.to,
+      ...(normalizedEmail.cc !== undefined ? { cc: normalizedEmail.cc } : {}),
       timestamp: normalizedEmail.timestamp,
       read: normalizedEmail.read,
       hasAttachments: normalizedEmail.hasAttachments,
@@ -276,23 +324,21 @@ class EmailCache {
         // Store lightweight metadata only (no content/attachments)
         const lightweightEmail = this.createLightweightEmail(email);
         cache.set(email.id, lightweightEmail);
-        if (isLoadMore) {
-          order.push(email.id); // Add to end for older emails
-        } else {
-          order.unshift(email.id); // Add to beginning for newer emails
-        }
+        order.push(email.id);
         newEmails++;
       } else {
         console.log(`📧 Email ${email.id} already in ${folder} cache, skipping`);
       }
     });
 
+    this._sortOrder(folder);
+
     // Maintain cache size (remove oldest if needed)
     this._maintainSize(folder);
-    
+
     // Save to localStorage
     this.saveToStorage();
-    
+
     console.log(`📧 After adding: ${folder} cache size: ${cache.size}, order length: ${order.length}, new emails: ${newEmails}`);
     
     return newEmails;
@@ -341,7 +387,8 @@ class EmailCache {
       // Store lightweight metadata only (no content/attachments)
       const lightweightEmail = this.createLightweightEmail(email);
       cache.set(email.id, lightweightEmail);
-      order.unshift(email.id); // Add to beginning for new emails
+      order.push(email.id);
+      this._sortOrder(folder);
       this._maintainSize(folder);
       
       // Save to localStorage
@@ -389,6 +436,11 @@ class EmailCache {
   isDataFresh(folder, maxAge = 5 * 60 * 1000) { // 5 minutes
     const lastQuery = folder === 'inbox' ? this.lastInboxQuery : this.lastSentQuery;
     return lastQuery && (Date.now() - lastQuery) < maxAge;
+  }
+
+  // Whether the folder's list has been fetched at least once
+  hasListed(folder) {
+    return !!(folder === 'inbox' ? this.lastInboxQuery : this.lastSentQuery);
   }
 
   // Check if there are more emails to load
@@ -662,6 +714,9 @@ const setupForm = document.getElementById('setup-form');
 const usernameInput = document.getElementById('username-input');
 const composeForm = document.getElementById('compose-form');
 const toInput = document.getElementById('to-input');
+const ccInput = document.getElementById('cc-input');
+const ccField = document.getElementById('cc-field');
+const showCcBtn = document.getElementById('show-cc-btn');
 const subjectInput = document.getElementById('subject-input');
 const bodyInput = document.getElementById('body-input');
 const bodyEditor = document.getElementById('body-editor');
@@ -677,6 +732,8 @@ const loadMoreBtn = document.getElementById('load-more-btn');
 const emailSubject = document.getElementById('email-subject');
 const emailFrom = document.getElementById('email-from');
 const emailTo = document.getElementById('email-to');
+const emailCc = document.getElementById('email-cc');
+const emailCcRow = document.getElementById('email-cc-row');
 const emailDate = document.getElementById('email-date');
 const emailAttachmentsHeader = document.getElementById('email-attachments-header');
 if (emailAttachmentsHeader) {
@@ -894,6 +951,7 @@ const composeBtn = document.getElementById('compose-btn');
 const backToInboxBtn = document.getElementById('back-to-inbox-btn');
 const backToInboxComposeBtn = document.getElementById('back-to-inbox-compose-btn');
 const replyBtn = document.getElementById('reply-btn');
+const replyAllBtn = document.getElementById('reply-all-btn');
 const deleteEmailBtn = document.getElementById('delete-email-btn');
 const backFromEmailBtn = document.getElementById('back-from-email-btn');
 const sendBtn = document.getElementById('send-btn');
@@ -1033,17 +1091,23 @@ backToInboxComposeBtn.addEventListener('click', () => {
   showInboxView();
 });
 
-replyBtn.addEventListener('click', async () => {
+async function openReply(all) {
   if (!viewingEmail) return;
-  // Reply is already open for this mail: keep the draft, bring it into view.
+  // A reply is already open for this mail: keep the draft, bring it into view,
+  // and only change who it goes to when the other button was pressed.
   if (composing && replyingTo && replyingTo.id === viewingEmail.id) {
+    if (replyAllMode !== all) applyReplyRecipients(replyingTo, all);
     composeSection.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     bodyEditor?.focus({ preventScroll: true });
     return;
   }
   replyingTo = viewingEmail;
+  replyAllMode = all;
   await showComposeView();
-});
+}
+
+replyBtn.addEventListener('click', () => openReply(false));
+if (replyAllBtn) replyAllBtn.addEventListener('click', () => openReply(true));
 
 deleteEmailBtn.addEventListener('click', async () => {
   if (viewingEmail && confirm('Delete this email?')) {
@@ -1069,6 +1133,14 @@ cancelBtn.addEventListener('click', () => {
 if (quoteToggle) {
   quoteToggle.addEventListener('click', () => {
     setQuoteExpanded(quoteToggle.getAttribute('aria-expanded') !== 'true');
+  });
+}
+
+if (showCcBtn) {
+  showCcBtn.addEventListener('click', () => {
+    if (ccField) ccField.hidden = false;
+    showCcBtn.hidden = true;
+    ccInput?.focus();
   });
 }
 
@@ -1442,9 +1514,15 @@ async function showEmailView(email) {
   // Populate email details
   emailSubject.textContent = email.subject || '(No subject)';
   emailFrom.textContent = email.from;
-  emailTo.textContent = email.to;
+  renderRecipientDetails(email);
   emailDate.textContent = new Date(email.timestamp).toLocaleString();
-  
+  // Mail cached before Cc was kept has none on its record: read it once.
+  loadCcIfMissing(email, currentFolder).then(() => {
+    if (!viewingEmail || viewingEmail.id !== email.id) return;
+    if (viewingEmail !== email && viewingEmail.cc === undefined) viewingEmail.cc = email.cc;
+    renderRecipientDetails(viewingEmail);
+  });
+
   // Clear attachments header
   if (emailAttachmentsHeader) {
     emailAttachmentsHeader.innerHTML = '';
@@ -1522,7 +1600,11 @@ async function showEmailView(email) {
   if (fullEmail !== email && !fullEmail.headers && email.headers) {
     fullEmail = { ...fullEmail, headers: email.headers };
   }
+  if (fullEmail !== email && !fullEmail.cc && email.cc !== undefined) {
+    fullEmail = { ...fullEmail, cc: email.cc };
+  }
   viewingEmail = fullEmail;
+  renderRecipientDetails(fullEmail);
 
   console.log(`📧 Final email data for display:`, {
     hasContent: !!fullEmail.content,
@@ -1800,6 +1882,101 @@ function replyRecipientFor(email) {
   return headers.reply_to || headers['reply-to'] || email?.from || '';
 }
 
+// Splits an address header into its entries. A comma inside a quoted name or
+// inside angle brackets does not split.
+function splitAddressList(value) {
+  const entries = [];
+  let current = '';
+  let inQuote = false;
+  let depth = 0;
+  for (const ch of String(value || '')) {
+    if (ch === '"') inQuote = !inQuote;
+    else if (!inQuote && ch === '<') depth++;
+    else if (!inQuote && ch === '>') depth = Math.max(0, depth - 1);
+    if (!inQuote && depth === 0 && (ch === ',' || ch === ';')) {
+      entries.push(current);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  entries.push(current);
+  return entries.map(entry => entry.trim()).filter(Boolean);
+}
+
+// The address of one entry, or '' when the entry is not exactly one address.
+function bareAddress(entry) {
+  const text = String(entry || '').trim();
+  const angled = text.match(/<([^<>]*)>$/);
+  const candidate = normalizeEmailAddress((angled ? angled[1] : text).trim()) || '';
+  return /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/.test(candidate) ? candidate : '';
+}
+
+// Who a reply to everyone goes to, the way Gmail fills it in: the sender and
+// the other people in To go in To, the people in Cc stay in Cc, and our own
+// address is left out.
+function replyAllRecipientsFor(email) {
+  const own = ownEmailAddress();
+  const seen = new Set(own ? [own] : []);
+  const take = (entries) => entries.filter((entry) => {
+    const key = bareAddress(entry).toLowerCase();
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const fromOwn = !!own && extractEmailAddress(email?.from).toLowerCase() === own;
+  const sender = fromOwn ? [] : splitAddressList(replyRecipientFor(email));
+  const to = take([...sender, ...splitAddressList(email?.to)]);
+  const cc = take(splitAddressList(email?.cc));
+  return { to, cc };
+}
+
+function setCcValue(value) {
+  if (ccInput) ccInput.value = value;
+  if (ccField) ccField.hidden = !value;
+  if (showCcBtn) showCcBtn.hidden = !!value;
+}
+
+function applyReplyRecipients(email, all) {
+  replyAllMode = !!all;
+  let to = [replyRecipientFor(email)];
+  let cc = [];
+  if (all) {
+    const everyone = replyAllRecipientsFor(email);
+    if (everyone.to.length) ({ to, cc } = everyone);
+  }
+  // A page still holding the older markup has no Cc field.
+  if (!ccInput) {
+    to = [...to, ...cc];
+    cc = [];
+  }
+  toInput.value = to.join(', ');
+  setCcValue(cc.join(', '));
+}
+
+// To and Cc lines of the open mail, and Reply all when there is more than one
+// person to answer.
+function renderRecipientDetails(email) {
+  emailTo.textContent = email?.to || '';
+  const cc = String(email?.cc || '').trim();
+  if (emailCc) emailCc.textContent = cc;
+  if (emailCcRow) emailCcRow.hidden = !cc;
+  if (replyAllBtn) {
+    const everyone = replyAllRecipientsFor(email);
+    replyAllBtn.hidden = everyone.to.length + everyone.cc.length < 2;
+  }
+}
+
+async function loadCcIfMissing(email, folder) {
+  if (!email || email.cc !== undefined || !userUid || !email.id) return;
+  try {
+    const snap = await get(ref(db, `${folder === 'inbox' ? 'emails' : 'sent'}/${userUid}/${email.id}/cc`));
+    email.cc = snap.exists() ? String(snap.val() || '') : '';
+  } catch (error) {
+    console.error('Could not read Cc for this mail:', error);
+  }
+}
+
 function replySubjectFor(email) {
   const subject = String(email?.subject || '').trim();
   return /^re:/i.test(subject) ? subject : `Re: ${subject}`;
@@ -2054,14 +2231,16 @@ async function showComposeView() {
   resetComposeQuoteUi();
 
   if (!isReply) {
+    replyAllMode = false;
     toInput.value = '';
+    setCcValue('');
     subjectInput.value = '';
     toInput.focus();
     return;
   }
 
-  toInput.value = replyRecipientFor(replyTarget);
-  subjectInput.value = replySubjectFor(replyTarget);
+  applyReplyRecipients(replyTarget, replyAllMode);
+subjectInput.value = replySubjectFor(replyTarget);
   focusEditorAtStart();
   composeSection.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 
@@ -2380,23 +2559,36 @@ async function sendEmail() {
   const isReply = !!replyTarget;
   const { body, htmlBody } = buildOutgoingBodies(getEditorHtml(), userPlain, isReply ? quoteState : null);
   
-  if ((to.match(/@/g) || []).length > 1) {
-    alert('Please enter one recipient. Sending to several addresses is not supported yet.');
+  // Every entry in To and Cc must be one address: a mistyped one stops the
+  // send instead of quietly leaving that person out.
+  const seenRecipients = new Set();
+  const readRecipients = (value) => {
+    const list = [];
+    for (const entry of splitAddressList(value)) {
+      const address = bareAddress(entry);
+      if (!address) return { invalid: entry };
+      if (seenRecipients.has(address.toLowerCase())) continue;
+      seenRecipients.add(address.toLowerCase());
+      list.push(address);
+    }
+    return { list };
+  };
+  const toRead = readRecipients(to);
+  const ccRead = toRead.invalid ? { list: [] } : readRecipients(ccInput ? ccInput.value : '');
+  const invalidEntry = toRead.invalid || ccRead.invalid;
+  if (invalidEntry) {
+    alert(`"${invalidEntry}" is not a valid email address. Separate several addresses with commas.`);
     return;
   }
-
-  // Extract email address from display name format (e.g., "Seth Caldwell <seth@snapchallenge.com>")
-  let emailAddress = extractEmailAddress(to) || to;
-
-  // Normalize email address to plain ASCII to avoid Unicode variants (bold, full-width, etc.)
-  emailAddress = normalizeEmailAddress(emailAddress);
-  
-  // Basic email validation
-  if (!emailAddress.match(/^[^\s@]+@[^\s@]+\.[^\s@]+$/)) {
+  const toList = toRead.list;
+  const ccList = ccRead.list;
+  if (!toList.length) {
     alert('Please enter a valid email address.');
     return;
   }
-  
+  const toLine = toList.join(', ');
+  const ccLine = ccList.join(', ');
+
   sendingEmail = true;
   const sendBtnLabel = sendBtn.textContent;
   sendBtn.disabled = true;
@@ -2409,7 +2601,8 @@ async function sendEmail() {
     // Use relative URL - CloudFront will route /api/* to API Gateway
     const apiEndpoint = config.apiEndpoint || '';
     const payload = {
-      to: emailAddress,
+      to: toLine,
+      ...(ccLine ? { cc: ccLine } : {}),
       subject: subject,
       body: body,
       domain: config.domain || window.location.hostname.replace(/^mail\./, ''), // Extract domain from hostname
@@ -2448,59 +2641,34 @@ async function sendEmail() {
     const result = await response.json();
     console.log('Email sent successfully:', result);
     
-    // Save to sent folder
     const sentEmail = {
-      to: emailAddress,
+      to: toLine,
+      ...(ccLine ? { cc: ccLine } : {}),
       subject: subject,
-      content: body,
-      timestamp: Date.now(),
+      timestamp: result.timestamp || Date.now(),
       from: `${username}@${config.domain || 'example.com'}`,
-      messageId: result.messageId || result.MessageId || `local_${Date.now()}`,
-      isReply,
-      replyTo: replyTarget ? replyTarget.id : null
+      messageId: result.messageId || result.MessageId || `local_${Date.now()}`
     };
-    
-    try {
-      console.log('📝 Attempting to save email to sent folder:', {
-        path: `sent/${userUid}`,
-        email: sentEmail,
-        userUid: userUid,
-        username: username
-      });
-      
-      const sentRef = await push(ref(db, `sent/${userUid}`), sentEmail);
-      console.log('✅ Email saved to sent folder with ID:', sentRef.key);
-      console.log('📁 Full Firebase path:', `sent/${userUid}/${sentRef.key}`);
-      
-      // Add to cache with the generated ID (sent emails are always read)
-      const sentEmailWithId = { ...sentEmail, id: sentRef.key, read: true };
-      emailCache.addEmail('sent', sentEmailWithId);
-      emailCache.updateEmailWithContent('sent', sentRef.key, sentEmailWithId);
-      console.log('✅ Email added to sent cache');
-      
-      // Update sent email count
-      await updateEmailCount('sent', 1);
+
+    if (result.sentId) {
+      // The server has already written the Sent record: show that one.
+      emailCache.addEmail('sent', { ...sentEmail, id: result.sentId, read: true });
       totalSentCount++;
-      console.log('✅ Sent email count updated to:', totalSentCount);
-      
-      // Verify the email was actually saved by reading it back
-      const verifyRef = ref(db, `sent/${userUid}/${sentRef.key}`);
-      const verifySnap = await get(verifyRef);
-      if (verifySnap.exists()) {
-        console.log('✅ Email verified in Firebase:', verifySnap.val());
-      } else {
-        console.error('❌ Email not found in Firebase after saving!');
+    } else {
+      // An older server does not say which record it wrote: keep our own copy.
+      try {
+        const localCopy = { ...sentEmail, content: body, isReply, replyTo: replyTarget ? replyTarget.id : null };
+        const sentRef = await push(ref(db, `sent/${userUid}`), localCopy);
+        const sentEmailWithId = { ...localCopy, id: sentRef.key, read: true };
+        emailCache.addEmail('sent', sentEmailWithId);
+        emailCache.updateEmailWithContent('sent', sentRef.key, sentEmailWithId);
+        await updateEmailCount('sent', 1);
+        totalSentCount++;
+      } catch (error) {
+        console.error('❌ Error saving to sent folder:', error);
       }
-      
-    } catch (error) {
-      console.error('❌ Error saving to sent folder:', error);
-      console.error('Error details:', {
-        message: error.message,
-        code: error.code,
-        stack: error.stack
-      });
     }
-    
+
     // A sent reply closes its box and leaves the mail it answered on screen;
     // a new message goes back to the list.
     // If the user moved on while it was sending, leave what they are doing alone.
@@ -2589,6 +2757,9 @@ function renderInboxList() {
   }
 }
 
+const LIST_PAGE_SIZE = 20;
+const LIST_REFRESH_SIZE = 50;
+
 async function loadInbox(loadMore = false) {
   if (!userUid) return;
   
@@ -2607,51 +2778,47 @@ async function loadInbox(loadMore = false) {
       console.log(`📧 Total inbox count from server: ${totalInboxCount}`);
     }
     
-    // Determine query parameters
+    // What to ask for: the page before the oldest mail we hold, whatever
+    // arrived since the newest we hold, or the newest page when we hold none.
+    const { newest, oldest } = emailCache.getTimestampBounds('inbox');
+    const olderPage = loadMore && !!oldest;
+    // Mail can be held before the folder was ever listed (a message just
+    // sent, say): that is not a list to refresh, the first page is still owed.
+    const refresh = !loadMore && !!newest && emailCache.hasListed('inbox');
+    const folderRef = ref(db, `emails/${userUid}`);
     let q;
-    if (loadMore && emailCache.getLastTimestamp('inbox')) {
-      // Load more emails (older than the last one we have)
-      q = query(
-        ref(db, `emails/${userUid}`), 
-        orderByChild('timestamp'), 
-        startAfter(emailCache.getLastTimestamp('inbox')), 
-        limitToLast(20)
-      );
-      console.log(`📧 Loading more emails after timestamp: ${emailCache.getLastTimestamp('inbox')}`);
-    } else if (!loadMore && emailCache.getLastTimestamp('inbox')) {
-      // Load only newer emails than what we have cached
-      q = query(
-        ref(db, `emails/${userUid}`), 
-        orderByChild('timestamp'), 
-        startAfter(emailCache.getLastTimestamp('inbox')), 
-        limitToLast(50)
-      );
-      console.log(`📧 Loading newer emails after cached timestamp: ${emailCache.getLastTimestamp('inbox')}`);
+    if (olderPage) {
+      // One extra: the oldest mail we hold comes back with its page.
+      q = query(folderRef, orderByChild('timestamp'), endAt(oldest), limitToLast(LIST_PAGE_SIZE + 1));
+    } else if (refresh) {
+      q = query(folderRef, orderByChild('timestamp'), startAt(newest), limitToLast(LIST_REFRESH_SIZE));
     } else {
-      // Initial load or refresh
-      q = query(ref(db, `emails/${userUid}`), orderByChild('timestamp'), limitToLast(20));
-      console.log('📧 Initial load of inbox emails');
+      q = query(folderRef, orderByChild('timestamp'), limitToLast(LIST_PAGE_SIZE));
     }
-    
+
     const snap = await get(q);
     const list = [];
     snap.forEach(child => list.push({ id: child.key, ...child.val() }));
     list.reverse(); // Most recent first
-    
-    console.log(`📧 Raw query returned ${list.length} emails`);
-    
+
+    // More arrived than one refresh holds: start again from the newest, so the
+    // list has no gap in the middle.
+    const overflowed = refresh && list.length === LIST_REFRESH_SIZE;
+    if (overflowed) emailCache.resetFolder('inbox');
+
     // Add to cache
     const newEmails = emailCache.addEmails('inbox', list, loadMore);
     emailCache.markDataFresh('inbox');
-    
-    // Update pagination state
-    if (list.length > 0) {
-      emailCache.setLastTimestamp('inbox', list[list.length - 1].timestamp);
-      emailCache.setHasMore('inbox', list.length === 20);
-    } else {
-      emailCache.setHasMore('inbox', false);
+
+    // A refresh that finds nothing new says nothing about older mail.
+    if (olderPage) {
+      emailCache.setHasMore('inbox', list.length === LIST_PAGE_SIZE + 1);
+    } else if (!refresh) {
+      emailCache.setHasMore('inbox', list.length === LIST_PAGE_SIZE);
+    } else if (overflowed) {
+      emailCache.setHasMore('inbox', true);
     }
-    
+
     // Update last email timestamp for real-time updates
     if (list.length > 0) {
       const maxTimestamp = Math.max(...list.map(e => e.timestamp));
@@ -2698,47 +2865,47 @@ async function loadSentEmails(loadMore = false) {
       totalSentCount = countSnap.exists() ? countSnap.val() : 0;
     }
     
-    // Determine query parameters
+    // What to ask for: the page before the oldest mail we hold, whatever
+    // arrived since the newest we hold, or the newest page when we hold none.
+    const { newest, oldest } = emailCache.getTimestampBounds('sent');
+    const olderPage = loadMore && !!oldest;
+    // Mail can be held before the folder was ever listed (a message just
+    // sent, say): that is not a list to refresh, the first page is still owed.
+    const refresh = !loadMore && !!newest && emailCache.hasListed('sent');
+    const folderRef = ref(db, `sent/${userUid}`);
     let q;
-    if (loadMore && emailCache.getLastTimestamp('sent')) {
-      // Load more emails (older than the last one we have)
-      q = query(
-        ref(db, `sent/${userUid}`), 
-        orderByChild('timestamp'), 
-        startAfter(emailCache.getLastTimestamp('sent')), 
-        limitToLast(20)
-      );
-    } else if (!loadMore && emailCache.getLastTimestamp('sent')) {
-      // Load only newer emails than what we have cached
-      q = query(
-        ref(db, `sent/${userUid}`), 
-        orderByChild('timestamp'), 
-        startAfter(emailCache.getLastTimestamp('sent')), 
-        limitToLast(50)
-      );
-      console.log(`📤 Loading newer sent emails after cached timestamp: ${emailCache.getLastTimestamp('sent')}`);
+    if (olderPage) {
+      // One extra: the oldest mail we hold comes back with its page.
+      q = query(folderRef, orderByChild('timestamp'), endAt(oldest), limitToLast(LIST_PAGE_SIZE + 1));
+    } else if (refresh) {
+      q = query(folderRef, orderByChild('timestamp'), startAt(newest), limitToLast(LIST_REFRESH_SIZE));
     } else {
-      // Initial load or refresh
-      q = query(ref(db, `sent/${userUid}`), orderByChild('timestamp'), limitToLast(20));
+      q = query(folderRef, orderByChild('timestamp'), limitToLast(LIST_PAGE_SIZE));
     }
-    
+
     const snap = await get(q);
     const list = [];
     snap.forEach(child => list.push({ id: child.key, ...child.val() }));
     list.reverse(); // Most recent first
-    
+
+    // More arrived than one refresh holds: start again from the newest, so the
+    // list has no gap in the middle.
+    const overflowed = refresh && list.length === LIST_REFRESH_SIZE;
+    if (overflowed) emailCache.resetFolder('sent');
+
     // Add to cache
     const newEmails = emailCache.addEmails('sent', list, loadMore);
     emailCache.markDataFresh('sent');
-    
-    // Update pagination state
-    if (list.length > 0) {
-      emailCache.setLastTimestamp('sent', list[list.length - 1].timestamp);
-      emailCache.setHasMore('sent', list.length === 20);
-    } else {
-      emailCache.setHasMore('sent', false);
+
+    // A refresh that finds nothing new says nothing about older mail.
+    if (olderPage) {
+      emailCache.setHasMore('sent', list.length === LIST_PAGE_SIZE + 1);
+    } else if (!refresh) {
+      emailCache.setHasMore('sent', list.length === LIST_PAGE_SIZE);
+    } else if (overflowed) {
+      emailCache.setHasMore('sent', true);
     }
-    
+
     if (!composing && !viewingEmail) {
       renderInboxList();
     }
@@ -2756,9 +2923,9 @@ function setupRealtimeListener() {
   if (!userUid || emailListener) return;
   
   // Use cached timestamp if available, otherwise use the global lastEmailTimestamp
-  const cachedTimestamp = emailCache.getLastTimestamp('inbox');
-  const listenerTimestamp = cachedTimestamp || lastEmailTimestamp;
-  
+  const cachedTimestamp = emailCache.getTimestampBounds('inbox').newest;
+  const listenerTimestamp = Math.max(cachedTimestamp, lastEmailTimestamp);
+
   console.log(`Setting up real-time email listener (timestamp: ${listenerTimestamp})`);
   
   // Only listen for emails newer than our last known timestamp
