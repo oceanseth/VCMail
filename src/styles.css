@@ -211,6 +211,169 @@ textarea {
   margin-top: 16px; 
 }
 
+/* Compose editor */
+.compose-editor-wrap {
+  margin: 8px 0 16px 0;
+}
+
+.compose-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid #ccc;
+  border-bottom: none;
+  border-radius: 4px 4px 0 0;
+  background: #f7f8fa;
+}
+
+.compose-toolbar button {
+  background: #fff;
+  color: #1a1a1a;
+  border: 1px solid #d0d7de;
+  border-radius: 4px;
+  padding: 6px 10px;
+  min-height: 32px;
+  cursor: pointer;
+  font-family: 'Inter', sans-serif;
+  font-size: 0.9em;
+  font-weight: 600;
+}
+
+.compose-toolbar button:hover,
+.compose-toolbar button:focus {
+  border-color: #2d72d9;
+  color: #2d72d9;
+  outline: none;
+}
+
+.body-editor {
+  min-height: 160px;
+  padding: 10px 12px;
+  border: 1px solid #ccc;
+  border-radius: 0 0 4px 4px;
+  font-family: 'Inter', sans-serif;
+  font-size: 1em;
+  line-height: 1.5;
+  box-sizing: border-box;
+  outline: none;
+  overflow-y: auto;
+  word-wrap: break-word;
+  white-space: pre-wrap;
+}
+
+.body-editor:focus {
+  border-color: #2d72d9;
+}
+
+.body-editor.is-empty:before {
+  content: attr(data-placeholder);
+  color: #888;
+  pointer-events: none;
+}
+
+.body-editor blockquote {
+  margin: 8px 0;
+  padding: 4px 12px;
+  border-left: 3px solid #2d72d9;
+  color: #555;
+}
+
+.body-editor ul {
+  margin: 8px 0;
+  padding-left: 22px;
+}
+
+.body-editor a {
+  color: #2d72d9;
+}
+
+#compose-assist-root:not([hidden]) {
+  margin: 8px 0;
+}
+
+.original-quote {
+  margin-top: 12px;
+  border: 1px solid #e0e4ea;
+  border-left: 4px solid #2d72d9;
+  border-radius: 4px;
+  background: #f8f9fa;
+  padding: 12px;
+  font-size: 0.9em;
+  color: #555;
+  user-select: text;
+}
+
+.original-quote-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.original-quote-label {
+  font-weight: 600;
+  color: #1a1a1a;
+}
+
+.original-quote-toggle {
+  background: none;
+  border: none;
+  color: #2d72d9;
+  cursor: pointer;
+  font-family: 'Inter', sans-serif;
+  font-size: 0.9em;
+  font-weight: 600;
+  padding: 4px 0;
+}
+
+.original-quote-toggle:hover,
+.original-quote-toggle:focus {
+  text-decoration: underline;
+  outline: none;
+}
+
+.original-quote-attr {
+  color: #666;
+  margin-bottom: 6px;
+}
+
+.original-quote-preview {
+  white-space: pre-wrap;
+  color: #666;
+  line-height: 1.4;
+}
+
+.original-quote-full {
+  max-height: 240px;
+  overflow: auto;
+  color: #444;
+  line-height: 1.45;
+  word-wrap: break-word;
+}
+
+.original-quote-full img {
+  max-width: 100%;
+  height: auto;
+}
+
+@media (max-width: 768px) {
+  .compose-toolbar button {
+    min-height: 40px;
+    padding: 8px 12px;
+  }
+
+  .body-editor {
+    min-height: 180px;
+    font-size: 1.05em;
+  }
+
+  .original-quote-toggle {
+    min-height: 40px;
+  }
+}
+
 /* Load more */
 .load-more-container {
   text-align: center;

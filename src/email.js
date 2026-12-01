@@ -21,6 +21,7 @@ import {
   getTargetCalendarId,
   setTargetCalendarId,
 } from "./googleCalendar.js";
+import { attachComposeAssist, detachComposeAssist } from "./composeAssist.js";
 
 // Get VCMail configuration from window object or use defaults
 const config = window.VCMAIL_CONFIG || vcmailConfig || {
@@ -147,6 +148,7 @@ let isSignUpMode = false; // Track if we're in sign-up mode
 let currentFolder = 'inbox'; // Track current folder (inbox or sent)
 let totalInboxCount = 0; // Track total inbox count
 let totalSentCount = 0; // Track total sent count
+let composeQuoteState = null; // Original message quote for the open compose/reply
 
 // Email cache management
 class EmailCache {
@@ -236,6 +238,7 @@ class EmailCache {
       messageId: normalizedEmail.messageId,
       contentType: normalizedEmail.contentType,
       contentS3Key: normalizedEmail.contentS3Key, // Keep S3 key reference
+      headers: normalizedEmail.headers || null,
       structure: normalizedEmail.structure ? {
         type: normalizedEmail.structure.type,
         boundary: normalizedEmail.structure.boundary,
@@ -361,7 +364,8 @@ class EmailCache {
         attachments: fullEmail.attachments || existing.attachments,
         hasAttachments: loadedAttachments.length > 0 ? true : existing.hasAttachments,
         attachmentCount: loadedAttachments.length > 0 ? loadedAttachments.length : existing.attachmentCount,
-        _attachmentsChecked: true
+        _attachmentsChecked: true,
+        headers: fullEmail.headers || existing.headers
       });
       // Don't save to localStorage - this is temporary in-memory data
     }
@@ -661,6 +665,10 @@ const composeForm = document.getElementById('compose-form');
 const toInput = document.getElementById('to-input');
 const subjectInput = document.getElementById('subject-input');
 const bodyInput = document.getElementById('body-input');
+const bodyEditor = document.getElementById('body-editor');
+const composeToolbar = document.getElementById('compose-toolbar');
+const composeAssistRoot = document.getElementById('compose-assist-root');
+const originalQuoteEl = document.getElementById('original-quote');
 
 // Display elements
 const inboxList = document.getElementById('inbox-list');
@@ -1043,6 +1051,20 @@ cancelBtn.addEventListener('click', () => {
   showInboxView();
 });
 
+if (composeToolbar) {
+  composeToolbar.addEventListener('mousedown', (e) => {
+    if (e.target.closest('button')) e.preventDefault();
+  });
+  composeToolbar.addEventListener('click', onComposeToolbarClick);
+}
+
+if (bodyEditor) {
+  bodyEditor.addEventListener('input', () => {
+    syncBodyInputFromEditor();
+    updateEditorEmptyState();
+  });
+}
+
 settingsBtn.addEventListener('click', () => {
   showSettingsView();
 });
@@ -1075,6 +1097,8 @@ function showSetupView() {
 }
 
 function showInboxView() {
+  void detachComposeAssist();
+  resetComposeQuoteUi();
   hideAllSections();
   inboxSection.classList.remove('hidden');
   appContainer.classList.remove('email-view-mode');
@@ -1579,6 +1603,358 @@ async function showEmailView(email) {
   console.log(`✅ Email view rendered successfully`);
 }
 
+const TRACKER_HOST_HINTS = [
+  'doubleclick.net',
+  'google-analytics.com',
+  'googletagmanager.com',
+  'facebook.com/tr',
+  'facebook.net',
+  'linkedin.com/px',
+  'ads.linkedin.com',
+  'list-manage.com',
+  'mailchimp.com',
+  'sendgrid.net',
+  'sparkpostmail.com',
+  'mandrillapp.com',
+  'hubspot.com',
+  'hubspotlinks.com',
+  'hs-analytics.net',
+  'hscta.net',
+  'marketo.com',
+  'mktoresp.com',
+  'pardot.com',
+  'eloqua.com',
+  'salesloft.com',
+  'outreach.io',
+  'mixmax.com',
+  'yesware.com',
+  'mailtrack.io',
+  'getresponse.com',
+  'constantcontact.com',
+  'awstrack.me',
+  'emltrk.com'
+];
+
+function looksLikeHtml(value) {
+  return typeof value === 'string' && /<[a-z][\s\S]*>/i.test(value);
+}
+
+function sanitizeHtmlFragment(html) {
+  if (typeof DOMPurify === 'undefined') {
+    const div = document.createElement('div');
+    div.textContent = html || '';
+    return div.innerHTML;
+  }
+  return DOMPurify.sanitize(html || '', {
+    ADD_ATTR: ['target'],
+    FORBID_TAGS: ['script', 'object', 'embed', 'applet', 'form', 'input', 'iframe', 'link', 'meta'],
+    FORBID_ATTR: [
+      'onload', 'onerror', 'onclick', 'onmouseover', 'onfocus', 'onblur', 'onchange',
+      'onsubmit', 'onreset', 'onselect', 'onkeydown', 'onkeypress', 'onkeyup',
+      'onmousedown', 'onmousemove', 'onmouseout', 'onmouseup', 'onabort',
+      'onresize', 'onscroll', 'onunload'
+    ],
+    ALLOW_DATA_ATTR: false,
+    SANITIZE_DOM: true,
+    KEEP_CONTENT: true
+  });
+}
+
+function htmlToPlainText(html) {
+  if (!html) return '';
+  const source = String(html);
+  if (!looksLikeHtml(source)) {
+    return source.replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ').trim();
+  }
+  const tmp = document.createElement('div');
+  tmp.innerHTML = sanitizeHtmlFragment(source);
+  return (tmp.innerText || tmp.textContent || '').replace(/\u00a0/g, ' ').replace(/\r\n/g, '\n').trim();
+}
+
+function quotePlainText(text) {
+  const normalized = String(text || '').replace(/\r\n/g, '\n');
+  if (!normalized) return '';
+  return normalized.split('\n').map(line => (line ? `> ${line}` : '>')).join('\n');
+}
+
+function rfcMessageIdFromEmail(email) {
+  if (!email) return '';
+  const headers = email.headers || {};
+  let raw = headers.message_id || headers['message-id'] || headers['Message-ID'] || '';
+  if (!raw && typeof email.messageId === 'string' && email.messageId.includes('@')) {
+    raw = email.messageId;
+  }
+  raw = String(raw).trim();
+  if (!raw) return '';
+  if (!raw.startsWith('<')) raw = `<${raw}`;
+  if (!raw.endsWith('>')) raw = `${raw}>`;
+  return raw;
+}
+
+function referencesFromEmail(email, inReplyTo) {
+  const headers = email?.headers || {};
+  const existing = String(headers.references || headers['references'] || headers['References'] || '').trim();
+  if (existing && inReplyTo) {
+    if (existing.includes(inReplyTo.replace(/^<|>$/g, ''))) return existing;
+    return `${existing} ${inReplyTo}`.trim();
+  }
+  return existing || inReplyTo || '';
+}
+
+function extractEmailAddress(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  const angled = raw.match(/<([^>]+)>/);
+  const candidate = (angled ? angled[1] : raw).trim();
+  const match = candidate.match(/[^\s@]+@[^\s@]+\.[^\s@]+/);
+  return match ? match[0] : candidate;
+}
+
+function getEditorHtml() {
+  return bodyEditor ? bodyEditor.innerHTML : '';
+}
+
+function getEditorPlain() {
+  if (!bodyEditor) {
+    return (bodyInput?.value || '').replace(/\u00a0/g, ' ').trim();
+  }
+  return (bodyEditor.innerText || bodyEditor.textContent || '').replace(/\u00a0/g, ' ').replace(/\r\n/g, '\n').trim();
+}
+
+function setEditorHtml(html) {
+  if (bodyEditor) {
+    bodyEditor.innerHTML = html || '';
+  }
+  syncBodyInputFromEditor();
+  updateEditorEmptyState();
+}
+
+function syncBodyInputFromEditor() {
+  if (!bodyInput) return;
+  if (bodyEditor) {
+    bodyInput.value = (bodyEditor.innerText || bodyEditor.textContent || '').replace(/\u00a0/g, ' ');
+  }
+}
+
+function updateEditorEmptyState() {
+  if (!bodyEditor) return;
+  const empty = !getEditorPlain();
+  bodyEditor.classList.toggle('is-empty', empty);
+}
+
+function ensureEditorSelection() {
+  if (!bodyEditor) return;
+  const sel = window.getSelection();
+  if (sel && sel.rangeCount && bodyEditor.contains(sel.anchorNode)) return;
+  bodyEditor.focus();
+  const range = document.createRange();
+  range.selectNodeContents(bodyEditor);
+  range.collapse(false);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+function insertTextAtCaret(text) {
+  if (!bodyEditor || text == null) return;
+  ensureEditorSelection();
+  bodyEditor.focus();
+  const inserted = document.execCommand('insertText', false, String(text));
+  if (!inserted) {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount && bodyEditor.contains(sel.anchorNode)) {
+      const range = sel.getRangeAt(0);
+      range.deleteContents();
+      const node = document.createTextNode(String(text));
+      range.insertNode(node);
+      range.setStartAfter(node);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } else {
+      bodyEditor.appendChild(document.createTextNode(String(text)));
+    }
+  }
+  syncBodyInputFromEditor();
+  updateEditorEmptyState();
+}
+
+function insertHtmlAtCaret(html) {
+  if (!bodyEditor || html == null) return;
+  ensureEditorSelection();
+  bodyEditor.focus();
+  const sanitized = sanitizeHtmlFragment(String(html));
+  const inserted = document.execCommand('insertHTML', false, sanitized);
+  if (!inserted) {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount && bodyEditor.contains(sel.anchorNode)) {
+      const range = sel.getRangeAt(0);
+      range.deleteContents();
+      const tmp = document.createElement('div');
+      tmp.innerHTML = sanitized;
+      const frag = document.createDocumentFragment();
+      while (tmp.firstChild) frag.appendChild(tmp.firstChild);
+      range.insertNode(frag);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } else {
+      bodyEditor.insertAdjacentHTML('beforeend', sanitized);
+    }
+  }
+  syncBodyInputFromEditor();
+  updateEditorEmptyState();
+}
+
+function onComposeToolbarClick(e) {
+  const btn = e.target.closest('button[data-cmd]');
+  if (!btn || !bodyEditor) return;
+  e.preventDefault();
+  ensureEditorSelection();
+  bodyEditor.focus();
+  const cmd = btn.getAttribute('data-cmd');
+  if (cmd === 'createLink') {
+    const url = window.prompt('Link URL:');
+    if (url) document.execCommand('createLink', false, url.trim());
+  } else if (cmd === 'formatBlock') {
+    document.execCommand('formatBlock', false, btn.getAttribute('data-value') || 'blockquote');
+  } else {
+    document.execCommand(cmd, false, null);
+  }
+  syncBodyInputFromEditor();
+  updateEditorEmptyState();
+}
+
+function isTinyTrackingImg(img) {
+  const w = parseInt(img.getAttribute('width'), 10);
+  const h = parseInt(img.getAttribute('height'), 10);
+  const style = img.getAttribute('style') || '';
+  const styleW = /(?:^|;)\s*width\s*:\s*1(?:\.0+)?px/i.test(style);
+  const styleH = /(?:^|;)\s*height\s*:\s*1(?:\.0+)?px/i.test(style);
+  if (w === 1 && h === 1) return true;
+  if (styleW && styleH) return true;
+  if (w === 1 && (h === 1 || !img.getAttribute('height'))) return true;
+  if (h === 1 && (w === 1 || !img.getAttribute('width'))) return true;
+  return false;
+}
+
+function stripTrackingPixels(html) {
+  if (!html) return '';
+  const tmp = document.createElement('div');
+  tmp.innerHTML = html;
+  tmp.querySelectorAll('img').forEach((img) => {
+    const src = (img.getAttribute('src') || '').toLowerCase();
+    const trackedHost = TRACKER_HOST_HINTS.some((hint) => src.includes(hint));
+    if (isTinyTrackingImg(img) || trackedHost) img.remove();
+  });
+  return tmp.innerHTML;
+}
+
+function originalContentToSanitizedHtml(content) {
+  if (!content) return '';
+  if (looksLikeHtml(content)) {
+    return stripTrackingPixels(sanitizeHtmlFragment(content));
+  }
+  const escaped = String(content)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  return escaped.split(/\n/).map(line => line || '<br>').join('<br>');
+}
+
+function formatQuoteAttribution(email) {
+  const when = email?.timestamp ? new Date(email.timestamp).toLocaleString() : '';
+  const from = email?.from || '';
+  if (when && from) return `On ${when}, ${from} wrote:`;
+  if (from) return `${from} wrote:`;
+  return 'Original message:';
+}
+
+function resetComposeQuoteUi() {
+  composeQuoteState = null;
+  if (originalQuoteEl) {
+    originalQuoteEl.hidden = true;
+    originalQuoteEl.replaceChildren();
+  }
+  setEditorHtml('');
+  if (bodyInput) bodyInput.value = '';
+}
+
+function renderQuoteCard(email, plain, sanitizedHtml) {
+  if (!originalQuoteEl) return;
+  const lines = String(plain || '').replace(/\r\n/g, '\n').split('\n');
+  while (lines.length && !lines[0].trim()) lines.shift();
+  const preview = lines.slice(0, 3).join('\n');
+  originalQuoteEl.hidden = false;
+  originalQuoteEl.replaceChildren();
+
+  const card = document.createElement('div');
+  card.className = 'original-quote-card';
+
+  const header = document.createElement('div');
+  header.className = 'original-quote-header';
+  const label = document.createElement('span');
+  label.className = 'original-quote-label';
+  label.textContent = 'Original message';
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'original-quote-toggle';
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.textContent = 'Show more';
+  header.appendChild(label);
+  header.appendChild(toggle);
+
+  const attr = document.createElement('div');
+  attr.className = 'original-quote-attr';
+  attr.textContent = formatQuoteAttribution(email);
+
+  const previewEl = document.createElement('div');
+  previewEl.className = 'original-quote-preview';
+  previewEl.textContent = preview;
+
+  const fullEl = document.createElement('div');
+  fullEl.className = 'original-quote-full';
+  fullEl.hidden = true;
+  fullEl.innerHTML = sanitizedHtml || '';
+
+  toggle.addEventListener('click', () => {
+    const expanded = toggle.getAttribute('aria-expanded') === 'true';
+    toggle.setAttribute('aria-expanded', expanded ? 'false' : 'true');
+    toggle.textContent = expanded ? 'Show more' : 'Show less';
+    fullEl.hidden = expanded;
+    previewEl.hidden = !expanded;
+  });
+
+  card.appendChild(header);
+  card.appendChild(attr);
+  card.appendChild(previewEl);
+  card.appendChild(fullEl);
+  originalQuoteEl.appendChild(card);
+}
+
+function getComposeAssistContext() {
+  const toValue = toInput?.value || '';
+  const recipient = extractEmailAddress(toValue);
+  const threadPlain = composeQuoteState?.plain || '';
+  const sent = (typeof emailCache.getAllEmails === 'function') ? emailCache.getAllEmails('sent') : [];
+  const sentToRecipient = (sent || [])
+    .filter((email) => {
+      const dest = extractEmailAddress(email.to || '');
+      return recipient && dest && dest.toLowerCase() === recipient.toLowerCase();
+    })
+    .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+    .slice(0, 5)
+    .map((email) => ({
+      subject: email.subject || '',
+      body: htmlToPlainText(email.content || '').slice(0, 1500)
+    }));
+  return {
+    subject: subjectInput?.value || '',
+    to: recipient || toValue,
+    threadPlain,
+    sentToRecipient
+  };
+}
+
 async function showComposeView() {
   hideAllSections();
   composeSection.classList.remove('hidden');
@@ -1590,25 +1966,54 @@ async function showComposeView() {
   
   // Remove scroll listener when composing
   removeScrollListener();
+
+  resetComposeQuoteUi();
+  setEditorHtml('');
   
   // Pre-fill form if replying
   if (replyingTo) {
     toInput.value = replyingTo.from;
-    subjectInput.value = replyingTo.subject.startsWith('Re:') ? replyingTo.subject : 'Re: ' + replyingTo.subject;
-    // Load email content if needed for reply
+    subjectInput.value = (replyingTo.subject || '').startsWith('Re:') ? replyingTo.subject : 'Re: ' + (replyingTo.subject || '');
     let replyContent = replyingTo.content;
-    if (replyingTo.contentS3Key && !replyingTo.content) {
+    if ((replyingTo.contentS3Key || replyingTo.messageId) && !replyingTo.content) {
       const folder = currentFolder === 'inbox' ? 'inbox' : 'sent';
       const loadedEmail = await loadEmailFromS3(replyingTo.id, folder);
       if (loadedEmail && loadedEmail.content) {
         replyContent = loadedEmail.content;
+        replyingTo = { ...replyingTo, ...loadedEmail };
       }
     }
-    bodyInput.value = `\n\n--- Original message ---\n${replyContent}`;
+    const sanitizedHtml = originalContentToSanitizedHtml(replyContent);
+    const plain = htmlToPlainText(replyContent);
+    const inReplyTo = rfcMessageIdFromEmail(replyingTo);
+    composeQuoteState = {
+      plain,
+      html: sanitizedHtml,
+      inReplyTo,
+      references: referencesFromEmail(replyingTo, inReplyTo)
+    };
+    renderQuoteCard(replyingTo, plain, sanitizedHtml);
   } else {
     toInput.value = '';
     subjectInput.value = '';
-    bodyInput.value = '';
+  }
+
+  if (composeAssistRoot && bodyEditor) {
+    await attachComposeAssist({
+      root: composeAssistRoot,
+      editor: bodyEditor,
+      getDraftText: () => {
+        if (!bodyEditor) return bodyInput?.value || '';
+        return (bodyEditor.innerText || bodyEditor.textContent || '').replace(/\u00a0/g, ' ');
+      },
+      insertText: insertTextAtCaret,
+      insertHtml: insertHtmlAtCaret,
+      getContext: getComposeAssistContext
+    });
+  }
+
+  if (bodyEditor) {
+    bodyEditor.focus();
   }
 }
 
@@ -1885,14 +2290,26 @@ function normalizeEmailAddress(input) {
 async function sendEmail() {
   const to = toInput.value.trim();
   const subject = subjectInput.value.trim();
-  const body = bodyInput.value.trim();
+  syncBodyInputFromEditor();
+  const userPlain = getEditorPlain();
+  if (!userPlain) {
+    alert('Please enter a message.');
+    return;
+  }
+
+  const quoteState = composeQuoteState;
+  const isReply = !!replyingTo;
+  let body = userPlain;
+  let htmlBody = stripTrackingPixels(sanitizeHtmlFragment(getEditorHtml()));
+  if (isReply && quoteState?.plain) {
+    body = `${userPlain}\n\n${quotePlainText(quoteState.plain)}`;
+    const quoteHtml = stripTrackingPixels(quoteState.html || originalContentToSanitizedHtml(quoteState.plain));
+    htmlBody = `${htmlBody}<blockquote>${quoteHtml}</blockquote>`;
+  }
+  htmlBody = stripTrackingPixels(htmlBody);
   
   // Extract email address from display name format (e.g., "Seth Caldwell <seth@snapchallenge.com>")
-  let emailAddress = to;
-  const emailMatch = to.match(/<(.+?)>/);
-  if (emailMatch) {
-    emailAddress = emailMatch[1];
-  }
+  let emailAddress = extractEmailAddress(to) || to;
 
   // Normalize email address to plain ASCII to avoid Unicode variants (bold, full-width, etc.)
   emailAddress = normalizeEmailAddress(emailAddress);
@@ -1910,18 +2327,27 @@ async function sendEmail() {
     // Send email via Lambda API
     // Use relative URL - CloudFront will route /api/* to API Gateway
     const apiEndpoint = config.apiEndpoint || '';
+    const payload = {
+      to: emailAddress,
+      subject: subject,
+      body: body,
+      domain: config.domain || window.location.hostname.replace(/^mail\./, ''), // Extract domain from hostname
+      htmlBody: htmlBody
+    };
+    if (isReply) {
+      const inReplyTo = quoteState?.inReplyTo || rfcMessageIdFromEmail(replyingTo);
+      if (inReplyTo) {
+        payload.inReplyTo = inReplyTo;
+        payload.references = quoteState?.references || inReplyTo;
+      }
+    }
     const response = await fetch(`${apiEndpoint}/api/sendEmail`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${idToken}`
       },
-      body: JSON.stringify({
-        to: emailAddress,
-        subject: subject,
-        body: body,
-        domain: config.domain || window.location.hostname.replace(/^mail\./, '') // Extract domain from hostname
-      })
+      body: JSON.stringify(payload)
     });
     
     if (!response.ok) {
@@ -1968,6 +2394,7 @@ async function sendEmail() {
       // Add to cache with the generated ID (sent emails are always read)
       const sentEmailWithId = { ...sentEmail, id: sentRef.key, read: true };
       emailCache.addEmail('sent', sentEmailWithId);
+      emailCache.updateEmailWithContent('sent', sentRef.key, sentEmailWithId);
       console.log('✅ Email added to sent cache');
       
       // Update sent email count
@@ -1997,6 +2424,8 @@ async function sendEmail() {
     composing = false;
     const wasReply = !!replyingTo;
     replyingTo = null;
+    await detachComposeAssist();
+    resetComposeQuoteUi();
     
     // If we were replying from sent folder, stay in sent folder to show the sent email
     if (wasReply && currentFolder === 'sent') {

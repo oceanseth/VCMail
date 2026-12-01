@@ -1,7 +1,7 @@
 const { S3Client, GetObjectCommand, PutObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const { SSMClient, GetParameterCommand } = require('@aws-sdk/client-ssm');
-const { SESClient, SendEmailCommand } = require('@aws-sdk/client-ses');
+const { SESClient, SendEmailCommand, SendRawEmailCommand } = require('@aws-sdk/client-ses');
 const crypto = require('crypto');
 const path = require('path');
 
@@ -2320,6 +2320,77 @@ function normalizeEmailAddress(input) {
     return value.trim();
 }
 
+function sanitizeHeaderValue(value) {
+    return String(value || '').replace(/[\r\n\x00]+/g, ' ').trim();
+}
+
+function formatRfcMessageId(value) {
+    const id = sanitizeHeaderValue(value);
+    if (!id) return '';
+    return id.startsWith('<') ? id : `<${id}>`;
+}
+
+function stripTrackingAndUnresolvedCid(html) {
+    if (!html || typeof html !== 'string') return '';
+    let out = html.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
+    out = out.replace(/<img\b[^>]*\bsrc\s*=\s*["']cid:[^"']*["'][^>]*>/gi, '');
+    out = out.replace(/<img\b[^>]*(?:width\s*=\s*["']?1(?:px)?["']?[^>]*height\s*=\s*["']?1(?:px)?["']?|height\s*=\s*["']?1(?:px)?["']?[^>]*width\s*=\s*["']?1(?:px)?["']?)[^>]*>/gi, '');
+    return out;
+}
+
+function encodeBase64Mime(text) {
+    const b64 = Buffer.from(String(text || ''), 'utf8').toString('base64');
+    return b64.replace(/(.{76})/g, '$1\r\n').trim();
+}
+
+function buildRawMime({
+    from,
+    to,
+    subject,
+    dateHeader,
+    messageIdHeader,
+    plainBody,
+    htmlBody,
+    inReplyTo,
+    references
+}) {
+    const headerLines = [
+        `From: ${sanitizeHeaderValue(from)}`,
+        `To: ${sanitizeHeaderValue(to)}`,
+        `Subject: ${sanitizeHeaderValue(subject)}`,
+        `Date: ${dateHeader}`,
+        `Message-ID: ${messageIdHeader}`,
+        'MIME-Version: 1.0'
+    ];
+    if (inReplyTo) headerLines.push(`In-Reply-To: ${inReplyTo}`);
+    if (references) headerLines.push(`References: ${references}`);
+
+    if (!htmlBody) {
+        headerLines.push('Content-Type: text/plain; charset=UTF-8');
+        headerLines.push('Content-Transfer-Encoding: base64');
+        return `${headerLines.join('\r\n')}\r\n\r\n${encodeBase64Mime(plainBody)}\r\n`;
+    }
+
+    const boundary = `vcmail_${crypto.randomBytes(12).toString('hex')}`;
+    headerLines.push(`Content-Type: multipart/alternative; boundary="${boundary}"`);
+    const safeHtml = stripTrackingAndUnresolvedCid(htmlBody);
+    const parts = [
+        `--${boundary}`,
+        'Content-Type: text/plain; charset=UTF-8',
+        'Content-Transfer-Encoding: base64',
+        '',
+        encodeBase64Mime(plainBody),
+        `--${boundary}`,
+        'Content-Type: text/html; charset=UTF-8',
+        'Content-Transfer-Encoding: base64',
+        '',
+        encodeBase64Mime(safeHtml),
+        `--${boundary}--`,
+        ''
+    ];
+    return `${headerLines.join('\r\n')}\r\n\r\n${parts.join('\r\n')}`;
+}
+
 async function handleSendEmail(event, decodedToken, headers, config = null) {
     try {
         if (!config || !config.firebaseApp) {
@@ -2347,10 +2418,15 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
             };
         }
 
-        const { to, body: emailBody } = body;
+        const { to, body: emailBody, htmlBody, inReplyTo, references } = body;
         // A subject is a single header line.
         const subject = typeof body.subject === 'string' ? body.subject.replace(/[\r\n]+/g, ' ').trim() : body.subject;
         const uid = decodedToken.uid;
+        const safeHtmlBody = (typeof htmlBody === 'string' && htmlBody.trim())
+            ? stripTrackingAndUnresolvedCid(htmlBody)
+            : '';
+        const inReplyToHeader = formatRfcMessageId(inReplyTo);
+        const referencesHeader = sanitizeHeaderValue(references);
 
         if (!to || !subject || !emailBody) {
             return {
@@ -2425,10 +2501,21 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
             
             // Generate a message ID (similar to SES format)
             const messageId = `vcmail-${Date.now()}-${Math.random().toString(36).substring(2, 15)}`;
-            
-            // Create email content in raw format (similar to what SES stores)
             const dateHeader = new Date().toUTCString();
-            const rawEmail = `From: ${senderEmail}\r\nTo: ${normalizedTo}\r\nSubject: ${subject}\r\nDate: ${dateHeader}\r\nMessage-ID: <${messageId}@${emailDomain}>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\n${emailBody}`;
+            const messageIdHeader = `<${messageId}@${emailDomain}>`;
+            const outboundContentType = safeHtmlBody ? 'text/html; charset=UTF-8' : 'text/plain; charset=UTF-8';
+            const storedBody = safeHtmlBody || emailBody;
+            const rawEmail = buildRawMime({
+                from: senderEmail,
+                to: normalizedTo,
+                subject,
+                dateHeader,
+                messageIdHeader,
+                plainBody: emailBody,
+                htmlBody: safeHtmlBody,
+                inReplyTo: inReplyToHeader,
+                references: referencesHeader
+            });
             
             // Save to S3 (same bucket as SES uses)
             const bucketName = config.s3BucketName || process.env.S3_BUCKET_NAME || 'vcmail-mail-inbox';
@@ -2448,12 +2535,14 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
                 from: senderEmail,
                 to: normalizedTo,
                 subject: subject,
-                body: emailBody,
+                body: storedBody,
                 headers: {
-                    'content-type': 'text/plain; charset=UTF-8',
+                    'content-type': outboundContentType,
                     'mime-version': '1.0',
                     'date': dateHeader,
-                    'message-id': `<${messageId}@${emailDomain}>`
+                    'message-id': messageIdHeader,
+                    ...(inReplyToHeader ? { 'in-reply-to': inReplyToHeader } : {}),
+                    ...(referencesHeader ? { 'references': referencesHeader } : {})
                 }
             };
             
@@ -2462,7 +2551,7 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
             
             // Also store in sender's sent folder (save to S3)
             const sentEmailKey = `email_${Date.now()}`;
-            const sentContentS3Key = await saveEmailContentToS3(uid, sentEmailKey, emailBody, 'sent', config);
+            const sentContentS3Key = await saveEmailContentToS3(uid, sentEmailKey, storedBody, 'sent', config);
             console.log(`[OK] Sent email content saved to S3: ${sentContentS3Key}`);
             
             const sentEmailRecord = {
@@ -2470,13 +2559,13 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
                 from: senderEmail,
                 to: to,
                 subject: subject,
-                contentType: 'text/plain',
+                contentType: safeHtmlBody ? 'text/html' : 'text/plain',
                 timestamp: Date.now(),
                 headers: {
-                    'content_type': 'text/plain; charset=UTF-8',
+                    'content_type': outboundContentType,
                     'mime_version': '1.0',
                     'date': dateHeader,
-                    'message_id': `<${messageId}@${emailDomain}>`
+                    'message_id': messageIdHeader
                 },
                 contentS3Key: sentContentS3Key
             };
@@ -2508,38 +2597,65 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
         const sesClient = config.sesClient || new SESClient({ 
             region: config.awsRegion || process.env.AWS_REGION || 'us-east-1' 
         });
-        
-        const emailParams = {
-            Source: senderEmail,
-            Destination: {
-                ToAddresses: [normalizedTo]
-            },
-            Message: {
-                Subject: {
-                    Data: subject,
-                    Charset: 'UTF-8'
-                },
-                Body: {
-                    Text: {
-                        Data: emailBody,
-                        Charset: 'UTF-8'
-                    }
-                }
-            },
-            // Use Configuration Set for better deliverability tracking
-            // This helps with reputation monitoring and deliverability
-            ConfigurationSetName: config.configurationSetName || `${config.domain?.split('.')[0] || 'vcmail'}-email-config`
-        };
+        const configurationSetName = config.configurationSetName || `${config.domain?.split('.')[0] || 'vcmail'}-email-config`;
+        const needsRawSend = Boolean(safeHtmlBody || inReplyToHeader || referencesHeader);
+        let sesResult;
 
-        console.log('Attempting to send email via SES with params:', JSON.stringify(emailParams, null, 2));
-        
-        const sesResult = await sesClient.send(new SendEmailCommand(emailParams));
+        if (needsRawSend) {
+            const dateHeader = new Date().toUTCString();
+            const rawMessageId = `<${crypto.randomBytes(16).toString('hex')}@${emailDomain}>`;
+            const rawEmail = buildRawMime({
+                from: senderEmail,
+                to: normalizedTo,
+                subject,
+                dateHeader,
+                messageIdHeader: rawMessageId,
+                plainBody: emailBody,
+                htmlBody: safeHtmlBody,
+                inReplyTo: inReplyToHeader,
+                references: referencesHeader
+            });
+            console.log('Attempting to send email via SES SendRawEmail (html and/or reply headers)');
+            sesResult = await sesClient.send(new SendRawEmailCommand({
+                Source: senderEmail,
+                Destinations: [normalizedTo],
+                RawMessage: { Data: Buffer.from(rawEmail, 'utf8') },
+                ConfigurationSetName: configurationSetName
+            }));
+        } else {
+            const emailParams = {
+                Source: senderEmail,
+                Destination: {
+                    ToAddresses: [normalizedTo]
+                },
+                Message: {
+                    Subject: {
+                        Data: subject,
+                        Charset: 'UTF-8'
+                    },
+                    Body: {
+                        Text: {
+                            Data: emailBody,
+                            Charset: 'UTF-8'
+                        }
+                    }
+                },
+                ConfigurationSetName: configurationSetName
+            };
+
+            console.log('Attempting to send email via SES with params:', JSON.stringify(emailParams, null, 2));
+            sesResult = await sesClient.send(new SendEmailCommand(emailParams));
+        }
+
         console.log('Email sent via SES successfully:', sesResult);
         console.log('Email will be processed by SES receipt rule and stored in Firebase automatically');
         
+        const storedBody = safeHtmlBody || emailBody;
+        const outboundContentType = safeHtmlBody ? 'text/html; charset=UTF-8' : 'text/plain; charset=UTF-8';
+
         // Store in sender's sent folder (for external emails, save to S3)
         const sentEmailKey = `email_${Date.now()}`;
-        const sentContentS3Key = await saveEmailContentToS3(uid, sentEmailKey, emailBody, 'sent', config);
+        const sentContentS3Key = await saveEmailContentToS3(uid, sentEmailKey, storedBody, 'sent', config);
         console.log(`[OK] Sent email content saved to S3: ${sentContentS3Key}`);
         
         const sentEmailRecord = {
@@ -2547,10 +2663,10 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
             from: senderEmail,
             to: normalizedTo,
             subject: subject,
-            contentType: 'text/plain',
+            contentType: safeHtmlBody ? 'text/html' : 'text/plain',
             timestamp: Date.now(),
             headers: {
-                'content_type': 'text/plain; charset=UTF-8',
+                'content_type': outboundContentType,
                 'mime_version': '1.0',
                 'date': new Date().toUTCString(),
                 'message_id': sesResult.MessageId

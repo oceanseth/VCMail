@@ -229,7 +229,20 @@
         <label>Subject:</label>
         <input class="input" id="subject-input" placeholder="Subject" />
         <label>Message:</label>
-        <textarea class="input" id="body-input" rows="8" required placeholder="Type your message here..."></textarea>
+        <div class="compose-editor-wrap">
+          <div id="compose-toolbar" class="compose-toolbar" role="toolbar" aria-label="Formatting">
+            <button type="button" data-cmd="bold" title="Bold" aria-label="Bold"><b>B</b></button>
+            <button type="button" data-cmd="italic" title="Italic" aria-label="Italic"><i>I</i></button>
+            <button type="button" data-cmd="underline" title="Underline" aria-label="Underline"><u>U</u></button>
+            <button type="button" data-cmd="insertUnorderedList" title="Bulleted list" aria-label="Bulleted list">• List</button>
+            <button type="button" data-cmd="createLink" title="Insert link" aria-label="Insert link">Link</button>
+            <button type="button" data-cmd="formatBlock" data-value="blockquote" title="Quote" aria-label="Quote">Quote</button>
+          </div>
+          <div id="body-editor" class="body-editor is-empty" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Message" data-placeholder="Type your message here..."></div>
+          <textarea class="input hidden" id="body-input" rows="8" tabindex="-1" aria-hidden="true"></textarea>
+          <div id="compose-assist-root" hidden></div>
+          <div id="original-quote" class="original-quote" hidden contenteditable="false"></div>
+        </div>
         <div class="actions">
           <button class="btn" type="submit" id="send-btn">Send</button>
           <button class="btn btn-secondary" type="button" id="cancel-compose-btn">Cancel</button>
