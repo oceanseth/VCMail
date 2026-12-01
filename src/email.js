@@ -1519,6 +1519,9 @@ async function showEmailView(email) {
   
   // Keep viewingEmail in sync with what is actually rendered: the loaded email
   // carries the attachments array the gcal import click handler reads.
+  if (fullEmail !== email && !fullEmail.headers && email.headers) {
+    fullEmail = { ...fullEmail, headers: email.headers };
+  }
   viewingEmail = fullEmail;
 
   console.log(`📧 Final email data for display:`, {
@@ -1656,8 +1659,19 @@ const PLAIN_TEXT_BLOCK_TAGS = new Set([
 ]);
 const PLAIN_TEXT_SKIP_TAGS = new Set(['STYLE', 'SCRIPT', 'HEAD', 'TITLE', 'TEMPLATE']);
 
+const HTML_TAG_HINT = /<\/?(?:html|body|div|p|br|span|table|tr|td|a|b|i|u|strong|em|ul|ol|li|img|blockquote|h[1-6]|font|center|pre|hr|style|head)(?:\s[^<>]*)?\/?>/i;
+
 function looksLikeHtml(value) {
-  return typeof value === 'string' && /<[a-z][\s\S]*>/i.test(value);
+  return typeof value === 'string' && HTML_TAG_HINT.test(value);
+}
+
+// Whether a stored mail body is HTML: its declared type decides, and the
+// content is only inspected when no type was recorded.
+function emailBodyIsHtml(email) {
+  const declared = String(email?.headers?.content_type || email?.contentType || '').toLowerCase();
+  if (declared.includes('text/html')) return true;
+  if (declared.includes('text/plain')) return false;
+  return looksLikeHtml(email?.content);
 }
 
 // Sanitized HTML that is safe to put in this page and in an outgoing mail.
@@ -1721,10 +1735,10 @@ function nodeToPlainText(root) {
     .trim();
 }
 
-function htmlToPlainText(html) {
+function htmlToPlainText(html, isHtml = looksLikeHtml(html)) {
   if (!html) return '';
   const source = String(html);
-  if (!looksLikeHtml(source)) {
+  if (!isHtml) {
     return source.replace(/\r\n/g, '\n').replace(/ /g, ' ').trim();
   }
   // A template's content is inert: nothing in it loads or runs.
@@ -1892,9 +1906,9 @@ function stripUnsendableImages(html) {
   return template.innerHTML;
 }
 
-function originalContentToSanitizedHtml(content) {
+function originalContentToSanitizedHtml(content, isHtml = looksLikeHtml(content)) {
   if (!content) return '';
-  if (looksLikeHtml(content)) {
+  if (isHtml) {
     return stripUnsendableImages(sanitizeHtmlFragment(content));
   }
   return escapeHtml(String(content).replace(/\r\n/g, '\n')).replace(/\n/g, '<br>');
@@ -1985,8 +1999,8 @@ function confirmDiscardDraft() {
 }
 
 let toastTimer = null;
+let toast = null;
 function showToast(message) {
-  let toast = document.getElementById('vcmail-toast');
   if (!toast) {
     toast = document.createElement('div');
     toast.id = 'vcmail-toast';
@@ -2058,15 +2072,16 @@ async function showComposeView() {
     // The user may have closed this reply, or opened another, while it loaded.
     if (!composing || replyingTo !== replyTarget) return;
     if (loadedEmail && loadedEmail.content) {
-      source = { ...replyTarget, ...loadedEmail };
+      source = { ...replyTarget, ...loadedEmail, headers: loadedEmail.headers || replyTarget.headers };
       replyingTo = source;
     }
   }
 
   const inReplyTo = rfcMessageIdFromEmail(source);
+  const isHtml = emailBodyIsHtml(source);
   composeQuoteState = {
-    plain: htmlToPlainText(source.content),
-    html: originalContentToSanitizedHtml(source.content),
+    plain: htmlToPlainText(source.content, isHtml),
+    html: originalContentToSanitizedHtml(source.content, isHtml),
     attribution: formatQuoteAttribution(source),
     inReplyTo,
     references: referencesFromEmail(source, inReplyTo),
@@ -2361,9 +2376,15 @@ async function sendEmail() {
   }
 
   const quoteState = composeQuoteState;
-  const isReply = !!replyingTo;
+  const replyTarget = replyingTo;
+  const isReply = !!replyTarget;
   const { body, htmlBody } = buildOutgoingBodies(getEditorHtml(), userPlain, isReply ? quoteState : null);
   
+  if ((to.match(/@/g) || []).length > 1) {
+    alert('Please enter one recipient. Sending to several addresses is not supported yet.');
+    return;
+  }
+
   // Extract email address from display name format (e.g., "Seth Caldwell <seth@snapchallenge.com>")
   let emailAddress = extractEmailAddress(to) || to;
 
@@ -2395,7 +2416,7 @@ async function sendEmail() {
       htmlBody: htmlBody
     };
     if (isReply) {
-      const inReplyTo = quoteState?.inReplyTo || rfcMessageIdFromEmail(replyingTo);
+      const inReplyTo = quoteState?.inReplyTo || rfcMessageIdFromEmail(replyTarget);
       if (inReplyTo) {
         payload.inReplyTo = inReplyTo;
         payload.references = quoteState?.references || inReplyTo;
@@ -2435,8 +2456,8 @@ async function sendEmail() {
       timestamp: Date.now(),
       from: `${username}@${config.domain || 'example.com'}`,
       messageId: result.messageId || result.MessageId || `local_${Date.now()}`,
-      isReply: !!replyingTo,
-      replyTo: replyingTo ? replyingTo.id : null
+      isReply,
+      replyTo: replyTarget ? replyTarget.id : null
     };
     
     try {
@@ -2482,10 +2503,13 @@ async function sendEmail() {
     
     // A sent reply closes its box and leaves the mail it answered on screen;
     // a new message goes back to the list.
-    if (replyingTo && viewingEmail) {
-      closeReplyComposer();
-    } else {
-      showInboxView();
+    // If the user moved on while it was sending, leave what they are doing alone.
+    if (composing && replyingTo === replyTarget) {
+      if (replyTarget && viewingEmail) {
+        closeReplyComposer();
+      } else {
+        showInboxView();
+      }
     }
     showToast('Message sent');
 

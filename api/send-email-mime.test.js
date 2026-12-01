@@ -60,6 +60,14 @@ describe('buildRawMime', () => {
         assert.equal(Buffer.from(parsed.body, 'base64').toString('utf8'), 'hello');
     });
 
+    it('stores a local plain copy readable as it is', () => {
+        const raw = buildRawMime({ ...base, plainBody: 'héllo\nline two', plainAsIs: true, inReplyTo: '<m2@elsewhere.org>' });
+        const parsed = parseRaw(raw);
+        assert.equal(parsed.headers['content-transfer-encoding'], '8bit');
+        assert.equal(parsed.headers['in-reply-to'], '<m2@elsewhere.org>');
+        assert.equal(parsed.body, 'héllo\nline two');
+    });
+
     it('carries the threading headers', () => {
         const parsed = parseRaw(buildRawMime({
             ...base, plainBody: 'x',
@@ -85,7 +93,10 @@ describe('buildRawMime', () => {
     it('encodes a subject that is not ASCII, and it decodes back', () => {
         const subject = 'Re: Café ☕ meeting — ' + 'é'.repeat(60);
         const parsed = parseRaw(buildRawMime({ ...base, subject, plainBody: 'x' }));
-        for (const line of parsed.headerLines) assert.match(line, /^[\x20-\x7e]*$/);
+        for (const line of parsed.headerLines) {
+            assert.match(line, /^[\x20-\x7e]*$/);
+            assert.ok(line.length <= 76, `header line of ${line.length}`);
+        }
         const decoded = parsed.headers['subject'].split(' ')
             .map((word) => Buffer.from(/^=\?UTF-8\?B\?(.*)\?=$/.exec(word)[1], 'base64').toString('utf8')).join('');
         assert.equal(decoded, subject);
@@ -109,6 +120,12 @@ describe('reply header values', () => {
     it('drops beacons and cid images from sent html, keeps real images', () => {
         const html = '<p>hi</p><img src="cid:logo123"><img src="https://t.example/p.gif" width="1" height="1"><img src="https://example.com/photo.jpg" width="400">';
         assert.equal(stripTrackingAndUnresolvedCid(html), '<p>hi</p><img src="https://example.com/photo.jpg" width="400">');
+    });
+
+    it('keeps images whose size merely starts with 1, and catches unquoted cid', () => {
+        const keep = '<img src="logo.png" width="120" height="150"><img height="18" width="16" src=a.png><img data-src="cid:z" src="ok.png">';
+        assert.equal(stripTrackingAndUnresolvedCid(keep), keep);
+        assert.equal(stripTrackingAndUnresolvedCid('<img src=cid:x><img src="CID:y" alt="a"><img src="t" width="1px" height="0">'), '');
     });
 });
 
@@ -226,6 +243,11 @@ describe('sendEmail with a reply', () => {
         assert.equal(res.statusCode, 200);
         assert.equal(config.sesCalls.length, 0);
         const inbox = Object.entries(db.data).filter(([k]) => k.startsWith('emails/u2/'));
+        // A plain message to the same domain is stored without a transfer encoding to undo.
+        const plainConfig = fakeConfig(seed());
+        await handleSendEmail(post({ to: 'bob@example.com', subject: 'hi', body: 'plain text here' }), { uid: 'u1' }, {}, plainConfig);
+        const rawPut = plainConfig.s3Calls.map((c) => String(c.input.Body)).find((b) => b.startsWith('From: '));
+        assert.ok(rawPut.endsWith('\r\n\r\nplain text here'), rawPut);
         assert.equal(inbox.length, 1);
         assert.match(inbox[0][1].headers.content_type, /^text\/html/);
         assert.equal(inbox[0][1].headers.references, '<m1@elsewhere.org> <m2@elsewhere.org>');

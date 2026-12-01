@@ -2381,7 +2381,7 @@ function encodeHeaderWords(value) {
     const words = [];
     let chunk = '';
     for (const ch of text) {
-        if (Buffer.byteLength(chunk + ch, 'utf8') > 45) {
+        if (Buffer.byteLength(chunk + ch, 'utf8') > 39) {
             words.push(chunk);
             chunk = '';
         }
@@ -2393,10 +2393,22 @@ function encodeHeaderWords(value) {
 
 function stripTrackingAndUnresolvedCid(html) {
     if (!html || typeof html !== 'string') return '';
-    let out = html.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
-    out = out.replace(/<img\b[^>]*\bsrc\s*=\s*["']cid:[^"']*["'][^>]*>/gi, '');
-    out = out.replace(/<img\b[^>]*(?:width\s*=\s*["']?1(?:px)?["']?[^>]*height\s*=\s*["']?1(?:px)?["']?|height\s*=\s*["']?1(?:px)?["']?[^>]*width\s*=\s*["']?1(?:px)?["']?)[^>]*>/gi, '');
-    return out;
+    const IMG_ATTR = {
+        src: /\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i,
+        width: /\swidth\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i,
+        height: /\sheight\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
+    };
+    const attr = (tag, name) => {
+        const m = IMG_ATTR[name].exec(tag);
+        return m ? (m[1] ?? m[2] ?? m[3] ?? '').trim() : null;
+    };
+    const isOnePixel = (value) => value !== null && /^[01](?:px)?$/i.test(value);
+    return html.replace(/<img\b[^>]*>/gi, (tag) => {
+        const src = attr(tag, 'src');
+        if (src !== null && /^cid:/i.test(src)) return '';
+        if (isOnePixel(attr(tag, 'width')) && isOnePixel(attr(tag, 'height'))) return '';
+        return tag;
+    });
 }
 
 function encodeBase64Mime(text) {
@@ -2413,7 +2425,8 @@ function buildRawMime({
     plainBody,
     htmlBody,
     inReplyTo,
-    references
+    references,
+    plainAsIs = false
 }) {
     const headerLines = [
         `From: ${sanitizeHeaderValue(from)}`,
@@ -2425,6 +2438,13 @@ function buildRawMime({
     ];
     if (inReplyTo) headerLines.push(`In-Reply-To: ${inReplyTo}`);
     if (references) headerLines.push(`References: ${references.split(' ').join('\r\n ')}`);
+
+    if (!htmlBody && plainAsIs) {
+        // A copy that is only stored, never transmitted: readers take the body as it is.
+        headerLines.push('Content-Type: text/plain; charset=UTF-8');
+        headerLines.push('Content-Transfer-Encoding: 8bit');
+        return `${headerLines.join('\r\n')}\r\n\r\n${plainBody}`;
+    }
 
     if (!htmlBody) {
         headerLines.push('Content-Type: text/plain; charset=UTF-8');
@@ -2573,6 +2593,7 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
                 dateHeader,
                 messageIdHeader,
                 plainBody: emailBody,
+                plainAsIs: true,
                 htmlBody: safeHtmlBody,
                 inReplyTo: inReplyToHeader,
                 references: referencesHeader
