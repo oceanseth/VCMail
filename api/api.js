@@ -1373,7 +1373,10 @@ async function storeEmailForUser(username, messageId, emailData, configParam = n
                 'content_type': emailData.headers.content_type || emailData.headers['content-type'] || '',
                 'mime_version': emailData.headers['mime-version'] || '',
                 'date': emailData.headers['date'] || '',
-                'message_id': emailData.headers['message-id'] || ''
+                'message_id': emailData.headers['message-id'] || '',
+                // Kept so a reply can thread and can honor Reply-To.
+                ...(emailData.headers['references'] ? { 'references': String(emailData.headers['references']).slice(0, 4000) } : {}),
+                ...(emailData.headers['reply-to'] ? { 'reply_to': decodeRfc2047(String(emailData.headers['reply-to'])).slice(0, 500) } : {})
             },
             username: username,
             hasAttachments: emailStructure ? emailStructure.attachments.length > 0 : false,
@@ -2361,9 +2364,31 @@ function sanitizeHeaderValue(value) {
 }
 
 function formatRfcMessageId(value) {
-    const id = sanitizeHeaderValue(value);
-    if (!id) return '';
-    return id.startsWith('<') ? id : `<${id}>`;
+    const id = sanitizeHeaderValue(value).replace(/^<+|>+$/g, '').replace(/[\s<>]/g, '');
+    return id ? `<${id}>` : '';
+}
+
+// A References value: only well-formed <id> tokens survive, newest last.
+function formatReferences(value) {
+    const ids = sanitizeHeaderValue(value).match(/<[^<>\s]+>/g) || [];
+    return ids.slice(-20).join(' ');
+}
+
+// RFC 2047 encoded-words for a header value that is not plain ASCII.
+function encodeHeaderWords(value) {
+    const text = sanitizeHeaderValue(value);
+    if (/^[ -~]*$/.test(text)) return text;
+    const words = [];
+    let chunk = '';
+    for (const ch of text) {
+        if (Buffer.byteLength(chunk + ch, 'utf8') > 45) {
+            words.push(chunk);
+            chunk = '';
+        }
+        chunk += ch;
+    }
+    if (chunk) words.push(chunk);
+    return words.map((word) => `=?UTF-8?B?${Buffer.from(word, 'utf8').toString('base64')}?=`).join('\r\n ');
 }
 
 function stripTrackingAndUnresolvedCid(html) {
@@ -2393,13 +2418,13 @@ function buildRawMime({
     const headerLines = [
         `From: ${sanitizeHeaderValue(from)}`,
         `To: ${sanitizeHeaderValue(to)}`,
-        `Subject: ${sanitizeHeaderValue(subject)}`,
+        `Subject: ${encodeHeaderWords(subject)}`,
         `Date: ${dateHeader}`,
         `Message-ID: ${messageIdHeader}`,
         'MIME-Version: 1.0'
     ];
     if (inReplyTo) headerLines.push(`In-Reply-To: ${inReplyTo}`);
-    if (references) headerLines.push(`References: ${references}`);
+    if (references) headerLines.push(`References: ${references.split(' ').join('\r\n ')}`);
 
     if (!htmlBody) {
         headerLines.push('Content-Type: text/plain; charset=UTF-8');
@@ -2462,7 +2487,7 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
             ? stripTrackingAndUnresolvedCid(htmlBody)
             : '';
         const inReplyToHeader = formatRfcMessageId(inReplyTo);
-        const referencesHeader = sanitizeHeaderValue(references);
+        const referencesHeader = formatReferences(references) || inReplyToHeader;
 
         if (!to || !subject || !emailBody) {
             return {
@@ -3948,6 +3973,10 @@ module.exports = {
     EMAIL_BODY_INLINE_MAX_BYTES,
     handleSetupEmail,
     handleSendEmail,
+    buildRawMime,
+    formatRfcMessageId,
+    formatReferences,
+    stripTrackingAndUnresolvedCid,
     handleSesEvent,
     storeEmailForUser
 };
