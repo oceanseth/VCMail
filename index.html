@@ -303,10 +303,11 @@
           <p class="users-status" id="users-status" role="status"></p>
           <h4 id="users-pending-heading">Waiting for approval</h4>
           <ul class="users-list" id="users-pending-list"></ul>
+          <button type="button" class="btn btn-danger users-action hidden" id="users-reject-all" data-action="rejectAll">Reject all</button>
           <h4>Mailboxes</h4>
           <ul class="users-list" id="users-list"></ul>
           <p class="settings-description">
-            Admins can approve or reject requests, make a user an admin, and delete users. Only the superadmin can change or delete an admin. Deleting a user frees the address and stops their mail; mail already stored is kept.
+            Admins can approve or reject requests, make a user an admin, and delete users. Only the superadmin can change or delete an admin. Deleting a user frees the address and stops new mail; mail already stored is kept and they can still read it.
           </p>
         </div>
 

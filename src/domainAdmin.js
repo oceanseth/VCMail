@@ -74,7 +74,7 @@ function setStatus(message, isError) {
 function button(label, action, uid, extra, className) {
   const b = document.createElement('button');
   b.type = 'button';
-  b.className = `btn ${className || 'btn-secondary'} users-action`;
+  b.className = `btn ${className == null ? 'btn-secondary' : className} users-action`;
   b.textContent = label;
   b.dataset.action = action;
   b.dataset.uid = uid;
@@ -129,11 +129,13 @@ function render(data) {
     li.textContent = 'Nobody is waiting.';
     pendingList.appendChild(li);
   }
+  const rejectAll = document.getElementById('users-reject-all');
+  if (rejectAll) rejectAll.classList.toggle('hidden', pending.length < 2);
   pending.forEach((p) => {
     const login = p.loginEmail ? `${p.loginEmail}${p.loginEmailVerified ? '' : ' (sign-in email not verified)'}` : '';
     const who = [p.name, login].filter(Boolean).join(', ');
     pendingList.appendChild(row(p.email || p.username, who ? `Requested by ${who}` : '', [
-      button('Approve', 'approve', p.uid, { label: p.email }, ''),
+      button('Approve', 'approve', p.uid, { label: p.email, username: p.username }, ''),
       button('Reject', 'reject', p.uid, { label: p.email }, 'btn-danger')
     ]));
   });
@@ -157,6 +159,8 @@ export async function refreshUsersPanel() {
   const section = document.getElementById('users-settings-section');
   if (!section) return;
   const state = await fetchAdminState();
+  // A failed read says nothing about the role: leave the page as it is.
+  if (!state) return;
   const roleRow = document.getElementById('account-role-row');
   const roleValue = document.getElementById('account-role');
   if (roleRow && roleValue) {
@@ -164,7 +168,7 @@ export async function refreshUsersPanel() {
     roleRow.classList.toggle('hidden', !show);
     roleValue.textContent = show ? ROLE_LABEL[state.role] || '' : '';
   }
-  if (!state || (state.role !== 'superadmin' && state.role !== 'admin')) {
+  if (state.role !== 'superadmin' && state.role !== 'admin') {
     section.classList.add('hidden');
     return;
   }
@@ -192,9 +196,11 @@ async function act(body) {
 async function onClick(event) {
   const b = event.target.closest('.users-action');
   if (!b || b.disabled) return;
-  const { action, uid, role, label } = b.dataset;
+  const { action, uid, role, label, username } = b.dataset;
+  if (action === 'rejectAll' && !confirm('Reject every request that is waiting?')) return;
   if (action === 'removeUser' && !confirm(`Delete ${label}? The address is freed and no new mail reaches them. Mail already stored is kept.`)) return;
   if (action === 'reject' && !confirm(`Reject the request for ${label}?`)) return;
   b.disabled = true;
-  await act({ action, uid, ...(role ? { role } : {}) });
+  await act({ action, ...(uid ? { uid } : {}), ...(role ? { role } : {}), ...(username ? { username } : {}) });
+  if (b.isConnected) b.disabled = false;
 }

@@ -20,8 +20,13 @@
  *     a domain, set domainAdmin/superadmin to a member's uid by hand.
  *
  * A "member" is someone with a mailbox, that is, a users/<uid>/profile. The
- * rules must keep that profile server-written, or a client could make itself
- * a member.
+ * rules must stop a client from creating that profile, or it could make itself
+ * a member. A client can still delete its own profile (rules do not validate
+ * deletes), so nothing here relies on the profile being present: the list and
+ * removal work from the usernames/ index.
+ *
+ * On a domain with the gate on, an ordinary member changing address waits
+ * for approval like anyone else.
  *
  * Who may do what:
  *   superadmin  everything below, plus: take admin away, remove an admin,
@@ -94,26 +99,29 @@ async function gateNewAddress(db, ctx) {
     let admin = await readAdmin(db);
 
     if (!admin.superadmin) {
-        // Someone who already has a mailbox here is only changing their address.
-        if (isMember) return { decision: 'proceed' };
-        const anyMailbox = await db.ref('usernames').limitToFirst(1).once('value');
-        if (anyMailbox.exists()) return { decision: 'proceed' };
-
-        // No mailbox and no superadmin: the first person in gets the role. The
-        // transaction keeps whoever is already there, so two people arriving
-        // together cannot both win.
-        await db.ref(`${ROOT}/superadmin`).transaction((current) => current || uid);
-        admin = await readAdmin(db);
-        if (admin.superadmin === uid) {
-            return { decision: 'proceed', first: true };
-        }
-        if (!admin.superadmin) {
-            throw new Error('Could not record the first administrator');
+        const anyMailbox = isMember || (await db.ref('usernames').limitToFirst(1).once('value')).exists();
+        if (anyMailbox) {
+            // An open domain. Look again before letting them through: the
+            // first person may have claimed the role while we were reading.
+            admin = await readAdmin(db);
+            if (!admin.superadmin) return { decision: 'proceed' };
+        } else {
+            // No mailbox and no superadmin: the first person in gets the role.
+            // The transaction keeps whoever is already there, so two people
+            // arriving together cannot both win.
+            await db.ref(`${ROOT}/superadmin`).transaction((current) => current || uid);
+            admin = await readAdmin(db);
+            if (admin.superadmin === uid) {
+                return { decision: 'proceed', first: true };
+            }
+            if (!admin.superadmin) {
+                throw new Error('Could not record the first administrator');
+            }
         }
     }
 
     const role = roleOf(admin, uid);
-    if (isManager(role) || isMember || !admin.approvalRequired) {
+    if (isManager(role) || !admin.approvalRequired) {
         return { decision: 'proceed' };
     }
 
@@ -191,8 +199,9 @@ async function profileOf(db, uid) {
 }
 
 /**
- * Carry out one administrative action. `isValidUsername` and `checkUsername`
- * come from the caller so an approval obeys the same rules as setupEmail.
+ * Carry out one administrative action. `isValidUsername` comes from the
+ * caller so an approval obeys the same name rules as setupEmail. (The
+ * per-domain hook ran when the request was made; it is not asked again.)
  * Throws AdminError for anything refused.
  */
 async function performAction(db, actorUid, body, deps) {
@@ -205,6 +214,12 @@ async function performAction(db, actorUid, body, deps) {
         if (typeof body.value !== 'boolean') throw new AdminError(400, 'value must be true or false');
         await db.ref(`${ROOT}/approvalRequired`).set(body.value);
         return { approvalRequired: body.value };
+    }
+
+    if (action === 'rejectAll') {
+        const count = Object.keys(admin.pending).length;
+        await db.ref(`${ROOT}/pending`).set(null);
+        return { rejected: count };
     }
 
     const target = body && body.uid;
@@ -220,6 +235,11 @@ async function performAction(db, actorUid, body, deps) {
         const request = admin.pending[target];
         if (!request) throw new AdminError(404, 'That request no longer exists.');
         const username = String(request.username || '').toLowerCase();
+        // The approval names the address the administrator was looking at. If
+        // the person has since asked for a different one, nothing is granted.
+        if (typeof body.username !== 'string' || body.username.toLowerCase() !== username) {
+            throw new AdminError(409, 'That request has changed. Check the list and try again.');
+        }
         if (!deps.isValidUsername(username)) throw new AdminError(400, 'The requested address is not valid. Reject it and ask them to choose another.');
         const email = `${username}@${domain}`;
         const encodedEmail = encodeEmailForFirebase(email);
@@ -228,14 +248,20 @@ async function performAction(db, actorUid, body, deps) {
             db.ref(`userEmails/${encodedEmail}`).once('value'),
             profileOf(db, target)
         ]);
-        if (holderSnap.exists() && holderSnap.val() !== target) throw new AdminError(409, 'Someone else took that address in the meantime. Reject the request and ask them to choose another.');
+        const taken = 'Someone else took that address in the meantime. Reject the request and ask them to choose another.';
+        if (holderSnap.exists() && holderSnap.val() !== target) throw new AdminError(409, taken);
         if (emailSnap.exists() && emailSnap.val() && emailSnap.val().uid !== target) throw new AdminError(409, 'That address is already mapped to another user.');
+        // Take the address in one step, so two approvals for the same address
+        // cannot both win.
+        const indexRef = db.ref(`usernames/${usernameIndexKey(username)}`);
+        await indexRef.transaction((current) => (current === null || current === undefined || current === target ? target : undefined));
+        const holderNow = await indexRef.once('value');
+        if (!holderNow.exists() || holderNow.val() !== target) throw new AdminError(409, taken);
         const updates = {};
         if (existing && existing.username !== username) {
             updates[`usernames/${usernameIndexKey(existing.username)}`] = null;
             if (existing.email) updates[`userEmails/${encodeEmailForFirebase(existing.email)}`] = null;
         }
-        updates[`usernames/${usernameIndexKey(username)}`] = target;
         updates[`users/${target}/profile`] = { username, email };
         updates[`userEmails/${encodedEmail}`] = { uid: target };
         updates[`${ROOT}/pending/${target}`] = null;
@@ -258,20 +284,28 @@ async function performAction(db, actorUid, body, deps) {
         }
 
         if (targetIsAdmin && role !== 'superadmin') throw new AdminError(403, 'Only the superadmin can remove an admin.');
-        if (!profile) throw new AdminError(404, 'That person does not have a mailbox on this domain.');
-        // The address is freed and the person stops being a member. Mail already
-        // stored for them is left in place.
+        // Work from the index, not the profile: free every address that points
+        // at this person, whatever their profile says or whether it exists.
+        const indexSnap = await db.ref('usernames').once('value');
+        const index = (indexSnap.exists() && indexSnap.val()) || {};
+        const held = Object.keys(index).filter((key) => index[key] === target);
+        if (!held.length && !profile) throw new AdminError(404, 'That person does not have a mailbox on this domain.');
+        // Every address stops and the person stops being a member. Mail
+        // already stored for them is left in place.
         const updates = {};
-        updates[`usernames/${usernameIndexKey(profile.username)}`] = null;
-        if (profile.email) updates[`userEmails/${encodeEmailForFirebase(profile.email)}`] = null;
+        const addresses = new Set(held.map((key) => `${usernameFromIndexKey(key)}@${domain}`));
+        if (profile && profile.email) addresses.add(profile.email);
+        for (const key of held) updates[`usernames/${key}`] = null;
+        for (const address of addresses) {
+            const path = `userEmails/${encodeEmailForFirebase(address)}`;
+            const mapped = await db.ref(path).once('value');
+            if (mapped.exists() && mapped.val() && mapped.val().uid === target) updates[path] = null;
+        }
         updates[`users/${target}/profile`] = null;
         updates[`${ROOT}/admins/${target}`] = null;
         updates[`${ROOT}/pending/${target}`] = null;
-        // Only drop the index entry if it still points at this person.
-        const holder = await db.ref(`usernames/${usernameIndexKey(profile.username)}`).once('value');
-        if (holder.exists() && holder.val() !== target) delete updates[`usernames/${usernameIndexKey(profile.username)}`];
         await db.ref().update(updates);
-        return { removed: target, username: profile.username };
+        return { removed: target, usernames: held.map(usernameFromIndexKey) };
     }
 
     throw new AdminError(400, 'Unknown action');

@@ -2164,8 +2164,10 @@ async function handleSetupEmail(event, decodedToken, headers, config) {
         // Roles and the approval gate (api/domainAdmin.js). On a domain with a
         // superadmin, someone new waits for approval instead of getting the
         // address straight away.
+        // Holding the index entry is not enough to skip the gate: only someone
+        // whose mailbox is already exactly this address has nothing to ask for.
         let becameSuperadmin = false;
-        if (!alreadyHeld) {
+        if (!(alreadyHeld && existingProfile && existingProfile.username === username)) {
             let gate;
             try {
                 gate = await domainAdmin.gateNewAddress(db, {
@@ -2213,6 +2215,8 @@ async function handleSetupEmail(event, decodedToken, headers, config) {
 
         updates[`usernames/${usernameIndexKey(username)}`] = uid;
         updates[`users/${uid}/profile`] = { username, email };
+        // Any request they had waiting is settled by this.
+        updates[`${domainAdmin.ROOT}/pending/${uid}`] = null;
         updates[`userEmails/${encodedEmail}`] = { uid };
 
         await db.ref().update(updates);

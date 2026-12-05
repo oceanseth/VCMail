@@ -83,7 +83,14 @@ function domain(initial = {}, name = 'example.org') {
         setup: async (uid, username) => parse(await handleSetupEmail(post({ username }), tok(uid), {}, config)),
         state: async (uid) => parse(await handleDomainAdmin('adminState', get(), tok(uid), {}, config)),
         users: async (uid) => parse(await handleDomainAdmin('adminUsers', get(), tok(uid), {}, config)),
-        act: async (uid, body) => parse(await handleDomainAdmin('adminAction', post(body), tok(uid), {}, config)),
+        // An approval names the address the administrator saw; unless a test
+        // says otherwise, that is whatever is in the list right now.
+        act: async (uid, body) => {
+            const sent = body && body.action === 'approve' && !('username' in body)
+                ? { ...body, username: db.data[`domainAdmin/pending/${body.uid}/username`] }
+                : body;
+            return parse(await handleDomainAdmin('adminAction', post(sent), tok(uid), {}, config));
+        },
         raw: async (route, event, uid) => parse(await handleDomainAdmin(route, event, tok(uid), {}, config))
     };
 }
@@ -386,6 +393,108 @@ describe('removing a member', () => {
         d.db.data['usernames/member'] = 'adm';
         assert.equal((await d.act('boss', { action: 'removeUser', uid: 'member' })).status, 200);
         assert.equal(d.db.data['usernames/member'], 'adm');
+    });
+});
+
+// ── Found in review ──────────────────────────────────────────────────────────
+
+describe('ways around the gate that are closed', () => {
+    it('removal frees every address that points at the person, and none lets them back in', async () => {
+        const d = await staffed();
+        // Two address changes at once used to leave two index entries.
+        d.db.data['usernames/second'] = 'member';
+        const res = await d.act('boss', { action: 'removeUser', uid: 'member' });
+        assert.equal(res.status, 200);
+        assert.deepEqual(res.body.usernames.sort(), ['member', 'second']);
+        assert.equal(d.db.data['usernames/second'], undefined);
+        assert.equal(d.db.data['usernames/member'], undefined);
+        assert.equal((await d.setup('member', 'second')).status, 202);
+        assert.equal(d.db.data['users/member/profile/username'], undefined);
+    });
+
+    it('holding an index entry without a mailbox does not skip the gate', async () => {
+        const d = await staffed();
+        d.db.data['usernames/leftover'] = 'stranger';
+        assert.equal((await d.setup('stranger', 'leftover')).status, 202);
+        assert.equal(d.db.data['users/stranger/profile/username'], undefined);
+    });
+
+    it('someone who deleted their own profile is still listed and can still be removed', async () => {
+        const d = await staffed();
+        await d.db.ref('users/member/profile').set(null);
+        assert.ok((await d.users('boss')).body.users.some((u) => u.uid === 'member'));
+        assert.equal((await d.act('boss', { action: 'removeUser', uid: 'member' })).status, 200);
+        assert.equal(d.db.data['usernames/member'], undefined);
+        assert.equal((await d.setup('member', 'member')).status, 202);
+    });
+
+    it('an approval is refused when the request changed after the administrator saw it', async () => {
+        const d = domain();
+        await d.setup('boss', 'boss');
+        await d.setup('eve', 'eve.smith');
+        await d.setup('eve', 'billing');
+        const res = await d.act('boss', { action: 'approve', uid: 'eve', username: 'eve.smith' });
+        assert.equal(res.status, 409);
+        assert.equal(d.db.data['usernames/billing'], undefined);
+        assert.equal(d.db.data['usernames/eve,smith'], undefined);
+        assert.equal((await d.raw('adminAction', post({ action: 'approve', uid: 'eve' }), 'boss')).status, 409);
+    });
+
+    it('setting up directly settles a waiting request, so a late approval cannot move the mailbox', async () => {
+        const d = domain();
+        await d.setup('boss', 'boss');
+        assert.equal((await d.setup('dan', 'dan-x')).status, 202);
+        await d.act('boss', { action: 'setApprovalRequired', value: false });
+        assert.equal((await d.setup('dan', 'dan-y')).status, 200);
+        assert.equal(d.db.data['domainAdmin/pending/dan/username'], undefined);
+        assert.equal((await d.act('boss', { action: 'approve', uid: 'dan', username: 'dan-x' })).status, 404);
+        assert.equal(d.db.data['usernames/dan-y'], 'dan');
+    });
+
+    it('on a gated domain a member changing address waits for approval and keeps the old one meanwhile', async () => {
+        const d = await staffed();
+        assert.equal((await d.setup('member', 'treasurer')).status, 202);
+        assert.equal(d.db.data['usernames/member'], 'member');
+        assert.equal(d.db.data['usernames/treasurer'], undefined);
+        assert.equal((await d.act('boss', { action: 'approve', uid: 'member' })).status, 200);
+        assert.equal(d.db.data['usernames/treasurer'], 'member');
+        assert.equal(d.db.data['usernames/member'], undefined);
+        assert.equal(d.db.data['users/member/profile/username'], 'treasurer');
+    });
+
+    it('two approvals for the same address at once give it to one person only', async () => {
+        const d = domain();
+        await d.setup('boss', 'boss');
+        await d.setup('a1', 'shared');
+        await d.setup('a2', 'shared');
+        const results = await Promise.all([
+            d.act('boss', { action: 'approve', uid: 'a1', username: 'shared' }),
+            d.act('boss', { action: 'approve', uid: 'a2', username: 'shared' })
+        ]);
+        assert.deepEqual(results.map((r) => r.status).sort(), [200, 409]);
+        const winner = d.db.data['usernames/shared'];
+        const loser = winner === 'a1' ? 'a2' : 'a1';
+        assert.equal(d.db.data[`users/${winner}/profile/username`], 'shared');
+        assert.equal(d.db.data[`users/${loser}/profile/username`], undefined);
+    });
+
+    it('removal leaves another person\'s address mapping alone', async () => {
+        const d = await staffed();
+        d.db.data['usernames/member'] = 'adm';
+        d.db.data['userEmails/member_at_example_dot_org/uid'] = 'adm';
+        assert.equal((await d.act('boss', { action: 'removeUser', uid: 'member' })).status, 200);
+        assert.equal(d.db.data['userEmails/member_at_example_dot_org/uid'], 'adm');
+    });
+
+    it('an administrator can clear the whole queue at once; a member cannot', async () => {
+        const d = await staffed();
+        await d.setup('w1', 'waiting1');
+        await d.setup('w2', 'waiting2');
+        assert.equal((await d.act('member', { action: 'rejectAll' })).status, 403);
+        const res = await d.act('adm', { action: 'rejectAll' });
+        assert.equal(res.status, 200);
+        assert.equal(res.body.rejected, 2);
+        assert.equal((await d.users('boss')).body.pending.length, 0);
     });
 });
 

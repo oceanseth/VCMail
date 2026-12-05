@@ -1235,8 +1235,9 @@ function showSetupView() {
   appContainer.classList.remove('email-view-mode');
   // Someone whose request is waiting for approval sees that here.
   showPendingNotice(null);
+  const askedFor = currentUser;
   fetchAdminState().then((state) => {
-    if (state && state.pending && !username) showPendingNotice(state.pending);
+    if (askedFor === currentUser && state && state.pending && !username) showPendingNotice(state.pending);
   });
 }
 
