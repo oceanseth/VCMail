@@ -1120,3 +1120,19 @@ textarea {
 
 
 
+
+/* Settings: Users (domain administration) */
+.users-approval { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; font-weight: 500; color: #333; }
+.users-approval input { width: auto; margin: 0; }
+.users-status { min-height: 1.2em; margin: 0 0 8px 0; color: #555; font-size: 0.9em; }
+.users-status-error { color: #c82333; }
+#users-settings-section h4 { margin: 16px 0 8px 0; font-size: 1em; color: #333; }
+.users-list { list-style: none; margin: 0 0 12px 0; padding: 0; }
+.users-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid #e0e4ea; flex-wrap: wrap; }
+.users-row:last-child { border-bottom: none; }
+.users-row-text { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
+.users-row-detail { color: #666; font-size: 0.85em; }
+.users-row-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.users-row-actions .btn { padding: 6px 12px; font-size: 0.9em; }
+.users-empty { color: #666; font-size: 0.9em; padding: 6px 0; }
+.setup-pending-notice { background: #fff8e1; border: 1px solid #f0d58a; border-radius: 8px; padding: 12px; color: #5c4a00; line-height: 1.5; }

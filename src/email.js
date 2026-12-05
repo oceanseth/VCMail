@@ -2,6 +2,7 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/9.23.0/firebas
 import { getAuth, onAuthStateChanged, signInWithPopup, GoogleAuthProvider, signOut, createUserWithEmailAndPassword, signInWithEmailAndPassword, EmailAuthProvider } from "https://www.gstatic.com/firebasejs/9.23.0/firebase-auth.js";
 import { getDatabase, ref, get, set, push, query, orderByChild, limitToLast, startAfter, startAt, endAt, onValue, onChildAdded } from "https://www.gstatic.com/firebasejs/9.23.0/firebase-database.js";
 import { firebaseConfig, vcmailConfig } from "./firebaseConfig.js";
+import { initDomainAdmin, fetchAdminState, showPendingNotice, refreshUsersPanel } from './domainAdmin.js';
 import {
   getGoogleOAuthClientId,
   isGoogleCalendarConfigured,
@@ -1232,6 +1233,12 @@ function showSetupView() {
   hideAllSections();
   setupSection.classList.remove('hidden');
   appContainer.classList.remove('email-view-mode');
+  // Someone whose request is waiting for approval sees that here.
+  showPendingNotice(null);
+  const askedFor = currentUser;
+  fetchAdminState().then((state) => {
+    if (askedFor === currentUser && state && state.pending && !username) showPendingNotice(state.pending);
+  });
 }
 
 function showInboxView() {
@@ -2348,6 +2355,7 @@ function showSettingsView() {
   
   // Update settings information
   updateSettingsInfo();
+  refreshUsersPanel();
 }
 
 function updateSettingsInfo() {
@@ -2548,6 +2556,13 @@ async function setupUsername() {
     
     const result = await response.json();
     const emailDomain = config.domain || 'example.com';
+    if (result.pending) {
+      // The domain has an approval gate: no mailbox yet.
+      usernameInput.value = '';
+      showPendingNotice({ email: result.email || `${uname}@${emailDomain}` });
+      return;
+    }
+    showPendingNotice(null);
     username = result.username || uname;
     userUid = currentUser.uid;
     userEmailDisplay.textContent = result.email || `${username}@${emailDomain}`;
@@ -3146,6 +3161,8 @@ function removeScrollListener() {
 }
 
 // Auth state management
+initDomainAdmin({ getUser: () => currentUser, apiEndpoint: config.apiEndpoint || '' });
+
 onAuthStateChanged(auth, async (user) => {
   console.log('Auth state changed:', user ? `User logged in (UID: ${user.uid})` : 'User logged out');
   currentUser = user;

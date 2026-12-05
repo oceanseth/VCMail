@@ -437,6 +437,7 @@ try {
 
 const firebaseInitializer = require('../firebaseInit');
 const domainHooks = require('./domainHooks');
+const domainAdmin = require('./domainAdmin');
 const { decodeQuotedPrintable: decodeQuotedPrintableNew } = require('../decodeQuotedPrintable');
 
 // Helper function to sanitize strings for logging (removes non-ASCII characters)
@@ -980,6 +981,21 @@ exports.handler = async (event, context) => {
                     }
                     const loadDecodedToken = await firebaseApp.auth().verifyIdToken(loadToken);
                     return await handleLoadEmail(event, loadDecodedToken.uid, headers, config, context);
+
+                case 'adminState':
+                case 'adminUsers':
+                case 'adminAction': {
+                    const adminToken = getAuthToken();
+                    if (!adminToken) {
+                        return {
+                            statusCode: 401,
+                            headers,
+                            body: JSON.stringify({ error: 'Authorization token required' })
+                        };
+                    }
+                    const adminDecodedToken = await firebaseApp.auth().verifyIdToken(adminToken);
+                    return await handleDomainAdmin(path, event, adminDecodedToken, headers, config);
+                }
 
                 case 'inlineImage':
                     // No Bearer required: auth is via signed token in query (for img src cacheable URLs)
@@ -2144,6 +2160,48 @@ async function handleSetupEmail(event, decodedToken, headers, config) {
         }
 
         const existingProfile = profileSnapshot.exists() ? profileSnapshot.val() : null;
+
+        // Roles and the approval gate (api/domainAdmin.js). On a domain with a
+        // superadmin, someone new waits for approval instead of getting the
+        // address straight away.
+        // Holding the index entry is not enough to skip the gate: only someone
+        // whose mailbox is already exactly this address has nothing to ask for.
+        let becameSuperadmin = false;
+        if (!(alreadyHeld && existingProfile && existingProfile.username === username)) {
+            let gate;
+            try {
+                gate = await domainAdmin.gateNewAddress(db, {
+                    uid,
+                    username,
+                    email,
+                    isMember: !!(existingProfile && existingProfile.username),
+                    loginEmail: decodedToken.email,
+                    loginEmailVerified: decodedToken.email_verified === true,
+                    name: decodedToken.name
+                });
+            } catch (gateError) {
+                if (!(gateError instanceof domainAdmin.AdminError)) throw gateError;
+                return {
+                    statusCode: gateError.statusCode,
+                    headers,
+                    body: JSON.stringify({ error: gateError.message })
+                };
+            }
+            if (gate.decision === 'pending') {
+                return {
+                    statusCode: 202,
+                    headers,
+                    body: JSON.stringify({
+                        pending: true,
+                        message: 'Your request was sent. An administrator of this domain has to approve it before the mailbox is created.',
+                        email: email,
+                        username: username
+                    })
+                };
+            }
+            becameSuperadmin = gate.first === true;
+        }
+
         const updates = {};
 
         if (existingProfile?.username && existingProfile.username !== username) {
@@ -2157,6 +2215,8 @@ async function handleSetupEmail(event, decodedToken, headers, config) {
 
         updates[`usernames/${usernameIndexKey(username)}`] = uid;
         updates[`users/${uid}/profile`] = { username, email };
+        // Any request they had waiting is settled by this.
+        updates[`${domainAdmin.ROOT}/pending/${uid}`] = null;
         updates[`userEmails/${encodedEmail}`] = { uid };
 
         await db.ref().update(updates);
@@ -2167,7 +2227,8 @@ async function handleSetupEmail(event, decodedToken, headers, config) {
             body: JSON.stringify({ 
                 message: 'Email setup successful',
                 email: email,
-                username: username
+                username: username,
+                ...(becameSuperadmin ? { role: 'superadmin' } : {})
             })
         };
 
@@ -2178,6 +2239,50 @@ async function handleSetupEmail(event, decodedToken, headers, config) {
             headers,
             body: JSON.stringify({ error: error.message })
         };
+    }
+}
+
+/**
+ * The administration endpoints: who am I here (adminState), the member and
+ * request lists (adminUsers), and one action at a time (adminAction).
+ * Everything is decided in api/domainAdmin.js from the caller's verified uid.
+ */
+async function handleDomainAdmin(route, event, decodedToken, headers, config) {
+    const respond = (statusCode, payload) => ({ statusCode, headers, body: JSON.stringify(payload) });
+    if (!config || !config.firebaseApp) return respond(500, { error: 'firebaseApp is not defined' });
+    const db = config.firebaseApp.database();
+    const uid = decodedToken.uid;
+    const method = String(event.httpMethod || (event.requestContext && event.requestContext.http && event.requestContext.http.method) || '').toUpperCase();
+    try {
+        if (route === 'adminState') {
+            return respond(200, await domainAdmin.getState(db, uid));
+        }
+        if (route === 'adminUsers') {
+            return respond(200, await domainAdmin.listUsers(db, uid, config.domain || 'example.com'));
+        }
+        if (method !== 'POST') return respond(405, { error: 'Use POST' });
+        let body;
+        try {
+            const decodedBody = event.isBase64Encoded
+                ? Buffer.from(event.body, 'base64').toString('utf-8')
+                : event.body;
+            body = typeof decodedBody === 'string' ? JSON.parse(decodedBody) : decodedBody;
+        } catch (error) {
+            return respond(400, { error: 'Invalid request body' });
+        }
+        if (!body || typeof body !== 'object') return respond(400, { error: 'Invalid request body' });
+        const result = await domainAdmin.performAction(db, uid, body, {
+            domain: config.domain || 'example.com',
+            isValidUsername
+        });
+        console.log(`[ADMIN] ${uid} ${body.action} ${body.uid || ''} on ${config.domain}`);
+        return respond(200, result);
+    } catch (error) {
+        if (error instanceof domainAdmin.AdminError) {
+            return respond(error.statusCode, { error: error.message });
+        }
+        console.error('Error in domain administration:', error);
+        return respond(500, { error: 'Something went wrong. Try again.' });
     }
 }
 
@@ -4056,6 +4161,7 @@ module.exports.handleLoadEmail = handleLoadEmail;
 
 module.exports = {
     handler: exports.handler,
+    handleDomainAdmin,
     decodeQuotedPrintable,
     decodeHtmlEntities,
     decodeRfc2047,
