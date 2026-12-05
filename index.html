@@ -142,6 +142,7 @@
           // Also run when config might become available later
           document.addEventListener('DOMContentLoaded', updateEmailDomainDisplay);
         </script>
+        <p id="setup-pending-notice" class="setup-pending-notice hidden" role="status"></p>
         <input class="input" id="username-input" required maxlength="32" placeholder="yourname" />
         <button class="btn" type="submit">Set Username</button>
       </form>
@@ -286,7 +287,27 @@
               <span class="info-label">User ID:</span>
               <span class="info-value" id="account-uid">Loading...</span>
             </div>
+            <div class="info-item hidden" id="account-role-row">
+              <span class="info-label">Role on this domain:</span>
+              <span class="info-value" id="account-role"></span>
+            </div>
           </div>
+        </div>
+
+        <div class="settings-section hidden" id="users-settings-section">
+          <h3>Users</h3>
+          <label class="users-approval hidden" id="users-approval-wrap">
+            <input type="checkbox" id="users-approval-toggle" />
+            New people need approval before they get a mailbox
+          </label>
+          <p class="users-status" id="users-status" role="status"></p>
+          <h4 id="users-pending-heading">Waiting for approval</h4>
+          <ul class="users-list" id="users-pending-list"></ul>
+          <h4>Mailboxes</h4>
+          <ul class="users-list" id="users-list"></ul>
+          <p class="settings-description">
+            Admins can approve or reject requests, make a user an admin, and delete users. Only the superadmin can change or delete an admin. Deleting a user frees the address and stops their mail; mail already stored is kept.
+          </p>
         </div>
 
         <div class="settings-section" id="calendar-settings-section">

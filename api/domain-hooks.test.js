@@ -47,6 +47,8 @@ function fakeDatabase(initial = {}) {
             const v = read(p);
             return { exists: () => v !== null && v !== undefined, val: () => v };
         },
+        // Enough of a query for "is there at least one child".
+        limitToFirst: () => refFor(p),
         set: async (v) => write(p, v),
         update: async (updates) => {
             for (const k of Object.keys(updates)) checkPath(p ? `${p}/${k}` : k);
@@ -438,7 +440,9 @@ describe('storeEmailForUser', () => {
 
 describe('addresses with a dot', () => {
     it('are indexed under a key the database accepts, and found again', async () => {
-        const db = fakeDatabase({});
+        // A domain that already has a mailbox and no superadmin: open to anyone
+        // signed in (see domain-admin.test.js for the approval gate).
+        const db = fakeDatabase({ 'usernames/earlier': 'u0' });
         const config = fakeConfig('example.com', db);
         const res = parse(await handleSetupEmail(post({ username: 'First.Last' }), { uid: 'u7' }, {}, config));
         assert.equal(res.status, 200);
