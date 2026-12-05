@@ -1,7 +1,7 @@
 const { S3Client, GetObjectCommand, PutObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const { SSMClient, GetParameterCommand } = require('@aws-sdk/client-ssm');
-const { SESClient, SendEmailCommand } = require('@aws-sdk/client-ses');
+const { SESClient, SendEmailCommand, SendRawEmailCommand } = require('@aws-sdk/client-ses');
 const crypto = require('crypto');
 const path = require('path');
 
@@ -1373,7 +1373,10 @@ async function storeEmailForUser(username, messageId, emailData, configParam = n
                 'content_type': emailData.headers.content_type || emailData.headers['content-type'] || '',
                 'mime_version': emailData.headers['mime-version'] || '',
                 'date': emailData.headers['date'] || '',
-                'message_id': emailData.headers['message-id'] || ''
+                'message_id': emailData.headers['message-id'] || '',
+                // Kept so a reply can thread and can honor Reply-To.
+                ...(emailData.headers['references'] ? { 'references': String(emailData.headers['references']).slice(0, 4000) } : {}),
+                ...(emailData.headers['reply-to'] ? { 'reply_to': decodeRfc2047(String(emailData.headers['reply-to'])).slice(0, 500) } : {})
             },
             username: username,
             hasAttachments: emailStructure ? emailStructure.attachments.length > 0 : false,
@@ -2356,6 +2359,175 @@ function normalizeEmailAddress(input) {
     return value.trim();
 }
 
+function sanitizeHeaderValue(value) {
+    return String(value || '').replace(/[\r\n\x00]+/g, ' ').trim();
+}
+
+function formatRfcMessageId(value) {
+    const id = sanitizeHeaderValue(value).replace(/^<+|>+$/g, '').replace(/[\s<>]/g, '');
+    return id ? `<${id}>` : '';
+}
+
+// A References value: only well-formed <id> tokens survive, newest last.
+function formatReferences(value) {
+    const ids = sanitizeHeaderValue(value).match(/<[^<>\s]+>/g) || [];
+    return ids.slice(-20).join(' ');
+}
+
+// RFC 2047 encoded-words for a header value that is not plain ASCII.
+function encodeHeaderWords(value) {
+    const text = sanitizeHeaderValue(value);
+    if (/^[ -~]*$/.test(text)) return text;
+    const words = [];
+    let chunk = '';
+    for (const ch of text) {
+        if (Buffer.byteLength(chunk + ch, 'utf8') > 39) {
+            words.push(chunk);
+            chunk = '';
+        }
+        chunk += ch;
+    }
+    if (chunk) words.push(chunk);
+    return words.map((word) => `=?UTF-8?B?${Buffer.from(word, 'utf8').toString('base64')}?=`).join('\r\n ');
+}
+
+function stripTrackingAndUnresolvedCid(html) {
+    if (!html || typeof html !== 'string') return '';
+    const IMG_ATTR = {
+        src: /\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i,
+        width: /\swidth\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i,
+        height: /\sheight\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
+    };
+    const attr = (tag, name) => {
+        const m = IMG_ATTR[name].exec(tag);
+        return m ? (m[1] ?? m[2] ?? m[3] ?? '').trim() : null;
+    };
+    const isOnePixel = (value) => value !== null && /^[01](?:px)?$/i.test(value);
+    return html.replace(/<img\b[^>]*>/gi, (tag) => {
+        const src = attr(tag, 'src');
+        if (src !== null && /^cid:/i.test(src)) return '';
+        if (isOnePixel(attr(tag, 'width')) && isOnePixel(attr(tag, 'height'))) return '';
+        return tag;
+    });
+}
+
+function encodeBase64Mime(text) {
+    const b64 = Buffer.from(String(text || ''), 'utf8').toString('base64');
+    return b64.replace(/(.{76})/g, '$1\r\n').trim();
+}
+
+// One address per line keeps a long recipient list inside the line limit.
+function foldAddressList(value) {
+    return sanitizeHeaderValue(value).split(/\s*,\s*/).filter(Boolean).join(',\r\n ');
+}
+
+const MAX_RECIPIENTS = 50;
+
+// Splits a To or Cc value into bare addresses. Every entry must hold exactly
+// one address: an entry that does not is reported, never dropped in silence.
+function parseRecipients(value) {
+    const raw = Array.isArray(value) ? value.join(',') : (typeof value === 'string' ? value : '');
+    const entries = [];
+    let current = '';
+    let inQuote = false;
+    let depth = 0;
+    for (const ch of raw) {
+        if (ch === '"') inQuote = !inQuote;
+        else if (!inQuote && ch === '<') depth++;
+        else if (!inQuote && ch === '>') depth = Math.max(0, depth - 1);
+        if (!inQuote && depth === 0 && (ch === ',' || ch === ';')) {
+            entries.push(current);
+            current = '';
+        } else {
+            current += ch;
+        }
+    }
+    entries.push(current);
+
+    const addresses = [];
+    const invalid = [];
+    const seen = new Set();
+    for (const entry of entries) {
+        const text = entry.trim();
+        if (!text) continue;
+        const angled = /<([^<>]*)>$/.exec(text);
+        const candidate = normalizeEmailAddress((angled ? angled[1] : text).trim()) || '';
+        if (!/^[^\s@<>,;"\x00-\x1f\x7f]+@[^\s@<>,;"\x00-\x1f\x7f]+\.[^\s@<>,;"\x00-\x1f\x7f]+$/.test(candidate)) {
+            invalid.push(text);
+            continue;
+        }
+        const key = candidate.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        addresses.push(candidate);
+    }
+    return { addresses, invalid };
+}
+
+// The Message-ID SES puts on a message it sends, built from the id it returns.
+function sesMessageIdHeader(sesMessageId, region) {
+    const host = (!region || region === 'us-east-1') ? 'email.amazonses.com' : `${region}.amazonses.com`;
+    return `<${sesMessageId}@${host}>`;
+}
+
+function buildRawMime({
+    from,
+    to,
+    cc,
+    subject,
+    dateHeader,
+    messageIdHeader,
+    plainBody,
+    htmlBody,
+    inReplyTo,
+    references,
+    plainAsIs = false
+}) {
+    const headerLines = [
+        `From: ${sanitizeHeaderValue(from)}`,
+        `To: ${foldAddressList(to)}`,
+        ...(cc ? [`Cc: ${foldAddressList(cc)}`] : []),
+        `Subject: ${encodeHeaderWords(subject)}`,
+        `Date: ${dateHeader}`,
+        `Message-ID: ${messageIdHeader}`,
+        'MIME-Version: 1.0'
+    ];
+    if (inReplyTo) headerLines.push(`In-Reply-To: ${inReplyTo}`);
+    if (references) headerLines.push(`References: ${references.split(' ').join('\r\n ')}`);
+
+    if (!htmlBody && plainAsIs) {
+        // A copy that is only stored, never transmitted: readers take the body as it is.
+        headerLines.push('Content-Type: text/plain; charset=UTF-8');
+        headerLines.push('Content-Transfer-Encoding: 8bit');
+        return `${headerLines.join('\r\n')}\r\n\r\n${plainBody}`;
+    }
+
+    if (!htmlBody) {
+        headerLines.push('Content-Type: text/plain; charset=UTF-8');
+        headerLines.push('Content-Transfer-Encoding: base64');
+        return `${headerLines.join('\r\n')}\r\n\r\n${encodeBase64Mime(plainBody)}\r\n`;
+    }
+
+    const boundary = `vcmail_${crypto.randomBytes(12).toString('hex')}`;
+    headerLines.push(`Content-Type: multipart/alternative; boundary="${boundary}"`);
+    const safeHtml = stripTrackingAndUnresolvedCid(htmlBody);
+    const parts = [
+        `--${boundary}`,
+        'Content-Type: text/plain; charset=UTF-8',
+        'Content-Transfer-Encoding: base64',
+        '',
+        encodeBase64Mime(plainBody),
+        `--${boundary}`,
+        'Content-Type: text/html; charset=UTF-8',
+        'Content-Transfer-Encoding: base64',
+        '',
+        encodeBase64Mime(safeHtml),
+        `--${boundary}--`,
+        ''
+    ];
+    return `${headerLines.join('\r\n')}\r\n\r\n${parts.join('\r\n')}`;
+}
+
 async function handleSendEmail(event, decodedToken, headers, config = null) {
     try {
         if (!config || !config.firebaseApp) {
@@ -2383,12 +2555,17 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
             };
         }
 
-        const { to, body: emailBody } = body;
+        const { body: emailBody, htmlBody, inReplyTo, references } = body;
         // A subject is a single header line.
         const subject = typeof body.subject === 'string' ? body.subject.replace(/[\r\n]+/g, ' ').trim() : body.subject;
         const uid = decodedToken.uid;
+        const safeHtmlBody = (typeof htmlBody === 'string' && htmlBody.trim())
+            ? stripTrackingAndUnresolvedCid(htmlBody)
+            : '';
+        const inReplyToHeader = formatRfcMessageId(inReplyTo);
+        const referencesHeader = formatReferences(references) || inReplyToHeader;
 
-        if (!to || !subject || !emailBody) {
+        if (!body.to || !subject || !emailBody) {
             return {
                 statusCode: 400,
                 headers,
@@ -2396,15 +2573,29 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
             };
         }
 
-        // Normalize recipient address to plain ASCII to avoid Unicode variants
-        const normalizedTo = normalizeEmailAddress(to);
-
-        // Basic email validation
-        if (!normalizedTo.match(/^[^\s@]+@[^\s@]+\.[^\s@]+$/)) {
+        const toParsed = parseRecipients(body.to);
+        const ccParsed = parseRecipients(body.cc);
+        const invalidRecipients = [...toParsed.invalid, ...ccParsed.invalid];
+        if (invalidRecipients.length || !toParsed.addresses.length) {
             return {
                 statusCode: 400,
                 headers,
-                body: JSON.stringify({ error: 'Invalid email address format' })
+                body: JSON.stringify({
+                    error: invalidRecipients.length
+                        ? `Invalid email address: ${invalidRecipients.slice(0, 3).join(', ').slice(0, 200)}`
+                        : 'Invalid email address format'
+                })
+            };
+        }
+        const toList = toParsed.addresses;
+        const toKeys = new Set(toList.map((address) => address.toLowerCase()));
+        const ccList = ccParsed.addresses.filter((address) => !toKeys.has(address.toLowerCase()));
+        const allRecipients = [...toList, ...ccList];
+        if (allRecipients.length > MAX_RECIPIENTS) {
+            return {
+                statusCode: 400,
+                headers,
+                body: JSON.stringify({ error: `A message can go to at most ${MAX_RECIPIENTS} addresses.` })
             };
         }
 
@@ -2437,180 +2628,226 @@ async function handleSendEmail(event, decodedToken, headers, config = null) {
         console.log(`[SENDEMAIL] Using domain: ${emailDomain} for sender email`);
         const senderEmail = `${senderUsername}@${emailDomain}`;
 
-        // Check if sending to same domain - handle directly without SES
-        if (normalizedTo.endsWith(`@${emailDomain}`)) {
-            const recipientUsername = normalizedTo.split('@')[0].toLowerCase();
-            console.log(`[INFO] Same-domain email detected. Recipient: ${recipientUsername}`);
-            
-            // Check if recipient exists
-            const recipientUsernameRef = firebaseApp.database().ref(`usernames/${usernameIndexKey(recipientUsername)}`);
+        const domainSuffix = `@${String(emailDomain).toLowerCase()}`;
+        const isLocal = (address) => address.toLowerCase().endsWith(domainSuffix);
+        const localRecipients = allRecipients.filter(isLocal);
+        const externalRecipients = allRecipients.filter((address) => !isLocal(address));
+        const localUsername = (address) => address.split('@')[0].toLowerCase();
+
+        // Every mailbox on this domain must exist before anything is sent.
+        for (const address of localRecipients) {
+            const recipientUsername = localUsername(address);
             const recipientUsernameSnapshot = isValidUsername(recipientUsername)
-                ? await recipientUsernameRef.once('value')
+                ? await firebaseApp.database().ref(`usernames/${usernameIndexKey(recipientUsername)}`).once('value')
                 : { exists: () => false };
-            
             if (!recipientUsernameSnapshot.exists()) {
                 return {
                     statusCode: 404,
                     headers,
-                    body: JSON.stringify({ 
-                        error: `Recipient ${to} does not exist. The user must set up their email address first.`,
+                    body: JSON.stringify({
+                        error: `Recipient ${address} does not exist. The user must set up their email address first.`,
                         errorCode: 'RecipientNotFound'
                     })
                 };
             }
-            
-            // Generate a message ID (similar to SES format)
-            const messageId = `vcmail-${Date.now()}-${Math.random().toString(36).substring(2, 15)}`;
-            
-            // Create email content in raw format (similar to what SES stores)
-            const dateHeader = new Date().toUTCString();
-            const rawEmail = `From: ${senderEmail}\r\nTo: ${normalizedTo}\r\nSubject: ${subject}\r\nDate: ${dateHeader}\r\nMessage-ID: <${messageId}@${emailDomain}>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\n${emailBody}`;
-            
+        }
+
+        const toHeader = toList.join(', ');
+        const ccHeader = ccList.join(', ');
+        const dateHeader = new Date().toUTCString();
+        const localMessageId = `vcmail-${Date.now()}-${Math.random().toString(36).substring(2, 15)}`;
+        const storedBody = safeHtmlBody || emailBody;
+        const outboundContentType = safeHtmlBody ? 'text/html; charset=UTF-8' : 'text/plain; charset=UTF-8';
+        const mimeFields = {
+            from: senderEmail,
+            to: toHeader,
+            cc: ccHeader,
+            subject,
+            dateHeader,
+            plainBody: emailBody,
+            htmlBody: safeHtmlBody,
+            inReplyTo: inReplyToHeader,
+            references: referencesHeader
+        };
+
+        // Addresses elsewhere go out through SES. Mailboxes on this domain are
+        // written directly further down and stay out of the SES envelope, so
+        // nobody receives the message twice.
+        let sesResult = null;
+        if (externalRecipients.length) {
+            const sesClient = config.sesClient || new SESClient({
+                region: config.awsRegion || process.env.AWS_REGION || 'us-east-1'
+            });
+            const configurationSetName = config.configurationSetName || `${config.domain?.split('.')[0] || 'vcmail'}-email-config`;
+            const needsRawSend = Boolean(safeHtmlBody || inReplyToHeader || referencesHeader || allRecipients.length > 1);
+
+            if (needsRawSend) {
+                const rawEmail = buildRawMime({
+                    ...mimeFields,
+                    messageIdHeader: `<${crypto.randomBytes(16).toString('hex')}@${emailDomain}>`
+                });
+                console.log(`Attempting to send email via SES SendRawEmail to ${externalRecipients.length} address(es)`);
+                sesResult = await sesClient.send(new SendRawEmailCommand({
+                    Source: senderEmail,
+                    Destinations: externalRecipients,
+                    RawMessage: { Data: Buffer.from(rawEmail, 'utf8') },
+                    ConfigurationSetName: configurationSetName
+                }));
+            } else {
+                const emailParams = {
+                    Source: senderEmail,
+                    Destination: {
+                        ToAddresses: [externalRecipients[0]]
+                    },
+                    Message: {
+                        Subject: {
+                            Data: subject,
+                            Charset: 'UTF-8'
+                        },
+                        Body: {
+                            Text: {
+                                Data: emailBody,
+                                Charset: 'UTF-8'
+                            }
+                        }
+                    },
+                    ConfigurationSetName: configurationSetName
+                };
+
+                console.log('Attempting to send email via SES with params:', JSON.stringify(emailParams, null, 2));
+                sesResult = await sesClient.send(new SendEmailCommand(emailParams));
+            }
+            console.log('Email sent via SES successfully:', sesResult);
+        }
+
+        const localMessageIdHeader = sesResult
+            ? sesMessageIdHeader(sesResult.MessageId, config.awsRegion || process.env.AWS_REGION)
+            : `<${localMessageId}@${emailDomain}>`;
+
+        // From here on SES may already have sent the message. Nothing below
+        // may turn that into an error: the sender would send it again and
+        // everyone outside would get it twice. Problems are reported in the
+        // reply instead.
+        const storedDeliveries = [];
+        const undelivered = [];
+        if (localRecipients.length) {
+            console.log(`[INFO] Same-domain delivery to ${localRecipients.length} mailbox(es)`);
+            const rawEmail = buildRawMime({ ...mimeFields, messageIdHeader: localMessageIdHeader, plainAsIs: true });
+
             // Save to S3 (same bucket as SES uses)
             const bucketName = config.s3BucketName || process.env.S3_BUCKET_NAME || 'vcmail-mail-inbox';
             const s3Client = config.s3Client || s3;
-            const s3Params = {
-                Bucket: bucketName,
-                Key: messageId,
-                Body: rawEmail,
-                ContentType: 'message/rfc822'
-            };
-            
-            await s3Client.send(new PutObjectCommand(s3Params));
-            console.log(`[OK] Email saved to S3: s3://${bucketName}/${messageId}`);
-            
-            // Create emailData structure similar to what parseEmailContent creates
+            try {
+                await s3Client.send(new PutObjectCommand({
+                    Bucket: bucketName,
+                    Key: localMessageId,
+                    Body: rawEmail,
+                    ContentType: 'message/rfc822'
+                }));
+                console.log(`[OK] Email saved to S3: s3://${bucketName}/${localMessageId}`);
+            } catch (rawCopyError) {
+                // Nothing has gone anywhere yet when SES was not involved.
+                if (!sesResult) throw rawCopyError;
+                console.error('[ERROR] Raw copy for same-domain delivery not saved:', rawCopyError);
+            }
+
+            // Same shape parseEmailContent produces for mail that arrives through SES
             const emailData = {
                 from: senderEmail,
-                to: normalizedTo,
+                to: toHeader,
+                cc: ccHeader,
                 subject: subject,
-                body: emailBody,
+                body: storedBody,
                 headers: {
-                    'content-type': 'text/plain; charset=UTF-8',
+                    'content-type': outboundContentType,
                     'mime-version': '1.0',
                     'date': dateHeader,
-                    'message-id': `<${messageId}@${emailDomain}>`
+                    'message-id': localMessageIdHeader,
+                    ...(inReplyToHeader ? { 'in-reply-to': inReplyToHeader } : {}),
+                    ...(referencesHeader ? { 'references': referencesHeader } : {})
                 }
             };
-            
-            // Store in Firebase using existing function (for recipient's inbox)
-            const storedDelivery = await storeEmailForUser(recipientUsername, messageId, emailData, config, null, 'local');
-            
-            // Also store in sender's sent folder (save to S3)
-            const sentEmailKey = `email_${Date.now()}`;
-            const sentContentS3Key = await saveEmailContentToS3(uid, sentEmailKey, emailBody, 'sent', config);
+
+            for (const address of localRecipients) {
+                let stored = null;
+                try {
+                    stored = await storeEmailForUser(localUsername(address), localMessageId, emailData, config, null, 'local');
+                } catch (storeError) {
+                    console.error(`[ERROR] Same-domain delivery to ${address} failed:`, storeError);
+                }
+                if (stored) storedDeliveries.push(stored);
+                else undelivered.push(address);
+            }
+
+            // Nobody received anything: say so, and a retry is safe.
+            if (!sesResult && !storedDeliveries.length) {
+                return {
+                    statusCode: 500,
+                    headers,
+                    body: JSON.stringify({ error: 'The message could not be delivered. Please try again.' })
+                };
+            }
+        }
+
+        // One record in the sender's sent folder, whoever it went to.
+        const sentTimestamp = Date.now();
+        const sentEmailKey = `email_${sentTimestamp}`;
+        const sentMessageId = sesResult ? sesResult.MessageId : localMessageId;
+        let sentRecordSaved = false;
+        try {
+            const sentContentS3Key = await saveEmailContentToS3(uid, sentEmailKey, storedBody, 'sent', config);
             console.log(`[OK] Sent email content saved to S3: ${sentContentS3Key}`);
-            
+
             const sentEmailRecord = {
-                messageId: messageId,
+                messageId: sentMessageId,
                 from: senderEmail,
-                to: to,
+                to: toHeader,
+                ...(ccHeader ? { cc: ccHeader } : {}),
                 subject: subject,
-                contentType: 'text/plain',
-                timestamp: Date.now(),
+                contentType: safeHtmlBody ? 'text/html' : 'text/plain',
+                timestamp: sentTimestamp,
                 headers: {
-                    'content_type': 'text/plain; charset=UTF-8',
+                    'content_type': outboundContentType,
                     'mime_version': '1.0',
                     'date': dateHeader,
-                    'message_id': `<${messageId}@${emailDomain}>`
+                    'message_id': localMessageIdHeader
                 },
                 contentS3Key: sentContentS3Key
             };
-            
-            const sentEmailRef = firebaseApp.database().ref(`sent/${uid}/${sentEmailKey}`);
-            await sentEmailRef.set(sentEmailRecord);
+
+            await firebaseApp.database().ref(`sent/${uid}/${sentEmailKey}`).set(sentEmailRecord);
+            sentRecordSaved = true;
             console.log(`[OK] Email saved to sender's sent folder: sent/${uid}/${sentEmailKey}`);
-            
+
             // Update sent email count
-            const sentCountsRef = firebaseApp.database().ref(`users/${uid}/emailCounts/sent`);
-            await sentCountsRef.transaction((currentCount) => {
+            await firebaseApp.database().ref(`users/${uid}/emailCounts/sent`).transaction((currentCount) => {
                 return (currentCount || 0) + 1;
             });
             console.log(`[OK] Sent email count updated`);
-
-            if (storedDelivery) await domainHooks.notifyEmailStored(storedDelivery);
-
-            return {
-                statusCode: 200,
-                headers,
-                body: JSON.stringify({
-                    message: 'Email sent successfully (same-domain delivery)',
-                    messageId: messageId
-                })
-            };
+        } catch (sentError) {
+            console.error('[ERROR] Message went out but its Sent record was not fully saved:', sentError);
         }
 
-        // External domain - use SES (use cached client from config)
-        const sesClient = config.sesClient || new SESClient({ 
-            region: config.awsRegion || process.env.AWS_REGION || 'us-east-1' 
-        });
-        
-        const emailParams = {
-            Source: senderEmail,
-            Destination: {
-                ToAddresses: [normalizedTo]
-            },
-            Message: {
-                Subject: {
-                    Data: subject,
-                    Charset: 'UTF-8'
-                },
-                Body: {
-                    Text: {
-                        Data: emailBody,
-                        Charset: 'UTF-8'
-                    }
-                }
-            },
-            // Use Configuration Set for better deliverability tracking
-            // This helps with reputation monitoring and deliverability
-            ConfigurationSetName: config.configurationSetName || `${config.domain?.split('.')[0] || 'vcmail'}-email-config`
-        };
-
-        console.log('Attempting to send email via SES with params:', JSON.stringify(emailParams, null, 2));
-        
-        const sesResult = await sesClient.send(new SendEmailCommand(emailParams));
-        console.log('Email sent via SES successfully:', sesResult);
-        console.log('Email will be processed by SES receipt rule and stored in Firebase automatically');
-        
-        // Store in sender's sent folder (for external emails, save to S3)
-        const sentEmailKey = `email_${Date.now()}`;
-        const sentContentS3Key = await saveEmailContentToS3(uid, sentEmailKey, emailBody, 'sent', config);
-        console.log(`[OK] Sent email content saved to S3: ${sentContentS3Key}`);
-        
-        const sentEmailRecord = {
-            messageId: sesResult.MessageId,
-            from: senderEmail,
-            to: normalizedTo,
-            subject: subject,
-            contentType: 'text/plain',
-            timestamp: Date.now(),
-            headers: {
-                'content_type': 'text/plain; charset=UTF-8',
-                'mime_version': '1.0',
-                'date': new Date().toUTCString(),
-                'message_id': sesResult.MessageId
-            },
-            contentS3Key: sentContentS3Key
-        };
-        
-        const sentEmailRef = firebaseApp.database().ref(`sent/${uid}/${sentEmailKey}`);
-        await sentEmailRef.set(sentEmailRecord);
-        console.log(`[OK] Email saved to sender's sent folder: sent/${uid}/${sentEmailKey}`);
-        
-        // Update sent email count
-        const sentCountsRef = firebaseApp.database().ref(`users/${uid}/emailCounts/sent`);
-        await sentCountsRef.transaction((currentCount) => {
-            return (currentCount || 0) + 1;
-        });
-        console.log(`[OK] Sent email count updated`);
+        for (const storedDelivery of storedDeliveries) {
+            try {
+                await domainHooks.notifyEmailStored(storedDelivery);
+            } catch (hookError) {
+                console.error('[ERROR] Domain hook failed after delivery:', hookError);
+            }
+        }
 
         return {
             statusCode: 200,
             headers,
-            body: JSON.stringify({ 
-                message: 'Email sent successfully',
-                messageId: sesResult.MessageId
+            body: JSON.stringify({
+                message: externalRecipients.length
+                    ? 'Email sent successfully'
+                    : 'Email sent successfully (same-domain delivery)',
+                messageId: sentMessageId,
+                // The sent folder record, so the page can show it without writing its own.
+                ...(sentRecordSaved ? { sentId: sentEmailKey, timestamp: sentTimestamp } : {}),
+                // Mailboxes on this domain the message could not be written to.
+                ...(undelivered.length ? { undelivered } : {})
             })
         };
 
@@ -3679,6 +3916,7 @@ async function handleLoadEmail(event, uid, headers, config, lambdaContext) {
                 subject: emailData.subject,
                 from: emailData.from,
                 to: emailData.to,
+                cc: emailData.cc || '',
                 timestamp: emailData.timestamp,
                 messageId: emailData.messageId,
                 hasAttachments: emailData.hasAttachments || attachmentUrls.length > 0, // Update if we found attachments
@@ -3832,6 +4070,11 @@ module.exports = {
     EMAIL_BODY_INLINE_MAX_BYTES,
     handleSetupEmail,
     handleSendEmail,
+    parseRecipients,
+    buildRawMime,
+    formatRfcMessageId,
+    formatReferences,
+    stripTrackingAndUnresolvedCid,
     handleSesEvent,
     storeEmailForUser
 };

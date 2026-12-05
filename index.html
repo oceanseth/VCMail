@@ -182,6 +182,7 @@
         <button class="btn" id="back-to-inbox-btn">&larr; Inbox</button>
         <div class="email-actions">
           <button class="btn" id="reply-btn">Reply</button>
+          <button class="btn" id="reply-all-btn" hidden>Reply all</button>
           <button class="btn btn-danger" id="delete-email-btn">Delete</button>
         </div>
       </div>
@@ -197,6 +198,10 @@
           <span class="email-detail-label">To:</span>
           <span id="email-to"></span>
         </div>
+        <div class="email-detail" id="email-cc-row" hidden>
+          <span class="email-detail-label">Cc:</span>
+          <span id="email-cc"></span>
+        </div>
         <div class="email-detail">
           <span class="email-detail-label">Date:</span>
           <span id="email-date"></span>
@@ -208,14 +213,22 @@
 
     <!-- Compose Section -->
     <section id="compose-section" class="hidden">
-      <div class="topbar">
+      <div class="topbar compose-topbar">
         <button class="btn" id="back-to-inbox-compose-btn">&larr; Inbox</button>
         <span></span>
       </div>
-      <h2>Compose Email</h2>
+      <h2 class="compose-title">New message</h2>
       <form id="compose-form">
-        <label>To:</label>
-        <input class="input" id="to-input" required placeholder="recipient@example.com" />
+        <div class="compose-field">
+          <label for="to-input" id="to-label">To</label>
+          <input class="input" id="to-input" required placeholder="recipient@example.com" />
+          <button type="button" class="compose-link-btn" id="show-cc-btn">Cc</button>
+          <button type="button" class="compose-link-btn" id="edit-subject-btn" hidden>Edit subject</button>
+        </div>
+        <div class="compose-field" id="cc-field" hidden>
+          <label for="cc-input">Cc</label>
+          <input class="input" id="cc-input" autocomplete="off" />
+        </div>
         <script>
           // Update placeholder
           document.addEventListener('DOMContentLoaded', function() {
@@ -226,13 +239,29 @@
             }
           });
         </script>
-        <label>Subject:</label>
-        <input class="input" id="subject-input" placeholder="Subject" />
-        <label>Message:</label>
-        <textarea class="input" id="body-input" rows="8" required placeholder="Type your message here..."></textarea>
-        <div class="actions">
+        <div class="compose-field" id="subject-field">
+          <label for="subject-input">Subject</label>
+          <input class="input" id="subject-input" placeholder="Subject" />
+        </div>
+        <div class="compose-editor-wrap">
+          <div id="body-editor" class="body-editor is-empty" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Message" data-placeholder="Write your message"></div>
+          <textarea class="input hidden" id="body-input" rows="8" tabindex="-1" aria-hidden="true"></textarea>
+          <button type="button" id="quote-toggle" class="quote-toggle" hidden aria-expanded="false" aria-controls="original-quote" title="Show quoted text" aria-label="Show quoted text">&bull;&bull;&bull;</button>
+          <div id="original-quote" class="original-quote" hidden></div>
+        </div>
+        <div class="compose-bottom">
           <button class="btn" type="submit" id="send-btn">Send</button>
-          <button class="btn btn-secondary" type="button" id="cancel-compose-btn">Cancel</button>
+          <div id="compose-toolbar" class="compose-toolbar" role="toolbar" aria-label="Formatting">
+            <button type="button" data-cmd="bold" title="Bold (Ctrl+B)" aria-label="Bold"><b>B</b></button>
+            <button type="button" data-cmd="italic" title="Italic (Ctrl+I)" aria-label="Italic"><i>I</i></button>
+            <button type="button" data-cmd="underline" title="Underline (Ctrl+U)" aria-label="Underline"><u>U</u></button>
+            <button type="button" data-cmd="insertUnorderedList" title="Bulleted list" aria-label="Bulleted list">&bull; List</button>
+            <button type="button" data-cmd="insertOrderedList" title="Numbered list" aria-label="Numbered list">1. List</button>
+            <button type="button" data-cmd="createLink" title="Insert link" aria-label="Insert link">Link</button>
+            <button type="button" data-cmd="formatBlock" data-value="blockquote" title="Quote" aria-label="Quote">Quote</button>
+            <button type="button" data-cmd="removeFormat" title="Remove formatting" aria-label="Remove formatting">Clear</button>
+          </div>
+          <button class="btn btn-secondary compose-discard" type="button" id="cancel-compose-btn">Discard</button>
         </div>
       </form>
     </section>
